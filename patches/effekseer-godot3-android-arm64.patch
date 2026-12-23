@@ -1,0 +1,51 @@
+diff --git a/Dev/Cpp/SConstruct b/Dev/Cpp/SConstruct
+index bb42f1d..3814496 100644
+--- a/Dev/Cpp/SConstruct
++++ b/Dev/Cpp/SConstruct
+@@ -356,3 +356,6 @@ elif env["platform"] == "android":
+     env["CXX"] = toolchain + "/bin/clang++"
+-    env["AR"] = toolchain + "/bin/" + arch_info["tool_path"] + "-ar"
++    env["LINK"] = toolchain + "/bin/clang++"
++    env["SHLINK"] = toolchain + "/bin/clang++"
++    env["AR"] = toolchain + "/bin/llvm-ar"
++    env["RANLIB"] = toolchain + "/bin/llvm-ranlib"
+ 
+@@ -365,4 +368,13 @@ elif env["platform"] == "android":
+     env.Append(CCFLAGS=arch_info["ccflags"])
++    env.Append(CXXFLAGS=["-std=c++14"])
++    if env["target"] == "debug":
++        env.Append(CCFLAGS=["-O0", "-g"])
++    else:
++        env.Append(CCFLAGS=["-O3", "-DNDEBUG"])
+     env.Append(LINKFLAGS=[
+         "-Wl,--gc-sections",
++        "-Wl,--exclude-libs,ALL",
++        "-Wl,-soname,libeffekseer.so",
++        "-Wl,--no-undefined",
++        "-static-libstdc++",
+         "--target=" + arch_info["target"] + env["android_api_level"],
+@@ -370,2 +382,3 @@ elif env["platform"] == "android":
+     ])
++    env.Append(LIBS=["log", "m", "dl"])
+ 
+diff --git a/Dev/Cpp/src/GDLibrary.cpp b/Dev/Cpp/src/GDLibrary.cpp
+index 448a2d5..0440f94 100644
+--- a/Dev/Cpp/src/GDLibrary.cpp
++++ b/Dev/Cpp/src/GDLibrary.cpp
+@@ -30 +30,16 @@ extern "C" void GDN_EXPORT EffekseerGodot_nativescript_init(void *handle)
+ }
++
++extern "C" void GDN_EXPORT godot_gdnative_init(godot_gdnative_init_options *option)
++{
++	EffekseerGodot_gdnative_init(option);
++}
++
++extern "C" void GDN_EXPORT godot_gdnative_terminate(godot_gdnative_terminate_options *option)
++{
++	EffekseerGodot_gdnative_terminate(option);
++}
++
++extern "C" void GDN_EXPORT godot_nativescript_init(void *handle)
++{
++	EffekseerGodot_nativescript_init(handle);
++}

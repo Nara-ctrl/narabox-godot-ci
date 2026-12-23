@@ -1,0 +1,325 @@
+name: Build Godot 3.6.3 ARM64 Android Runtime and Effekseer
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_effekseer:
+        description: Build EffekseerForGodot3 Android ARM64 GDNative library
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-godot3-aar:
+    name: Build Godot 3.6.3 ARM64 AAR (NaraBox Phase 1C)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GODOT_COMMIT_SHA: a3378686f7196db78d7b3cc7947f72a13bc4864c
+      ANDROID_NDK_VERSION: 29.0.14206865
+      ANDROID_COMPILE_SDK: "36"
+      ANDROID_BUILD_TOOLS: 36.1.0
+      SCONS_VERSION: 4.8.1
+    steps:
+      - name: Checkout CI repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Disk usage before cleanup:"
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup
+          ANDROID_SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ -d "${ANDROID_SDK_DIR}/platforms" ]; then
+            sudo find "${ANDROID_SDK_DIR}/platforms" -mindepth 1 -maxdepth 1 ! -name "android-${ANDROID_COMPILE_SDK}" -exec rm -rf {} +
+          fi
+          if [ -d "${ANDROID_SDK_DIR}/build-tools" ]; then
+            sudo find "${ANDROID_SDK_DIR}/build-tools" -mindepth 1 -maxdepth 1 ! -name "${ANDROID_BUILD_TOOLS}" -exec rm -rf {} +
+          fi
+          if [ -d "${ANDROID_SDK_DIR}/ndk" ]; then
+            sudo find "${ANDROID_SDK_DIR}/ndk" -mindepth 1 -maxdepth 1 ! -name "${ANDROID_NDK_VERSION}" -exec rm -rf {} +
+          fi
+          sudo rm -rf "${ANDROID_SDK_DIR}/system-images" "${ANDROID_SDK_DIR}/add-ons" "${ANDROID_SDK_DIR}/extras" "${ANDROID_SDK_DIR}/ndk-bundle"
+          sudo chown -R "$(id -u):$(id -g)" "${ANDROID_SDK_DIR}"
+          echo "Disk usage after cleanup:"
+          df -h
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Install SCons
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir "scons==${SCONS_VERSION}"
+          scons --version
+
+      - name: Ensure required Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ANDROID_SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="${ANDROID_SDK_DIR}/cmdline-tools/latest/bin/sdkmanager"
+          test -x "${SDKMANAGER}"
+          (set +o pipefail; yes | "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_DIR}" --licenses > /dev/null) || true
+          "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_DIR}" "ndk;${ANDROID_NDK_VERSION}" "platforms;android-${ANDROID_COMPILE_SDK}" "build-tools;${ANDROID_BUILD_TOOLS}"
+          NDK_DIR="${ANDROID_SDK_DIR}/ndk/${ANDROID_NDK_VERSION}"
+          test -d "${NDK_DIR}"
+          echo "ANDROID_HOME=${ANDROID_SDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK=${NDK_DIR}" >> "${GITHUB_ENV}"
+          java -version
+
+      - name: Shallow-fetch pinned Godot 3.6.3-stable
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p godot artifacts
+          git -C godot init
+          git -C godot remote add origin https://github.com/godotengine/godot.git
+          git -C godot fetch --depth 1 origin "${GODOT_COMMIT_SHA}"
+          git -C godot checkout --detach FETCH_HEAD
+          test "$(git -C godot rev-parse HEAD)" = "${GODOT_COMMIT_SHA}"
+
+      - name: Verify and apply Godot 3.6.3 patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C godot apply --check "${GITHUB_WORKSPACE}/patches/godot-3x-narabox-1c.patch"
+          git -C godot apply "${GITHUB_WORKSPACE}/patches/godot-3x-narabox-1c.patch"
+          git -C godot status --short
+          git -C godot diff --stat
+
+      - name: Run host Linux pread64 and overlay smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          g++ -std=gnu++14 -O2 -pthread -Wall -Wextra -Werror -Igodot/core/io tests/pread_fd_smoke_test.cpp -o /tmp/pread_fd_3x_smoke_test
+          /tmp/pread_fd_3x_smoke_test
+          g++ -std=gnu++14 -O2 -pthread -Wall -Wextra -Werror -DNARABOX_HOST_STANDALONE_TEST -Igodot/core/io tests/res_data_overlay_smoke_test.cpp -o /tmp/res_data_overlay_smoke_test
+          /tmp/res_data_overlay_smoke_test
+          rm -f /tmp/pread_fd_3x_smoke_test /tmp/res_data_overlay_smoke_test
+
+      - name: Build patched Godot 3.6.3 ARM64 runtime AAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd godot
+          scons -j"$(nproc)" platform=android android_arch=arm64v8 tools=no target=release debug_symbols=no lto=none
+          test -s platform/android/java/lib/libs/release/arm64-v8a/libgodot_android.so
+          test -s platform/android/java/lib/libs/release/arm64-v8a/libc++_shared.so
+          cd platform/android/java
+          chmod +x ./gradlew
+          ./gradlew :lib:assembleTemplateRelease -x :lib:compileGodotNativeLibsTemplateReleaseArm64v8 --no-daemon
+          cp lib/build/outputs/aar/godot-lib.release.aar "${GITHUB_WORKSPACE}/artifacts/godot-lib.3.6.3-narabox-1c.template_release.aar"
+          test -s "${GITHUB_WORKSPACE}/artifacts/godot-lib.3.6.3-narabox-1c.template_release.aar"
+
+      - name: Verify AAR contents, JNI exports, Java APIs, and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Disk usage after build:"
+          df -h
+          cd artifacts
+          AAR_FILE="godot-lib.3.6.3-narabox-1c.template_release.aar"
+          unzip -l "${AAR_FILE}" | grep -F "jni/arm64-v8a/libgodot_android.so"
+          unzip -l "${AAR_FILE}" | grep -F "jni/arm64-v8a/libc++_shared.so"
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "${VERIFY_DIR}"' EXIT
+          unzip -q "${AAR_FILE}" "jni/arm64-v8a/libgodot_android.so" "classes.jar" -d "${VERIFY_DIR}"
+          SO_FILE="${VERIFY_DIR}/jni/arm64-v8a/libgodot_android.so"
+          readelf -h "${SO_FILE}" | grep -F "AArch64"
+          nm -D --defined-only "${SO_FILE}" | grep -E '[[:space:]]T[[:space:]]+Java_org_godotengine_godot_GodotLib_registerPackFd$'
+          nm -D --defined-only "${SO_FILE}" | grep -E '[[:space:]]T[[:space:]]+Java_org_godotengine_godot_GodotLib_clearPackFds$'
+          readelf -Ws --dyn-syms "${SO_FILE}" | grep -E 'FUNC[[:space:]]+GLOBAL[[:space:]]+DEFAULT[[:space:]]+[0-9]+[[:space:]]+Java_org_godotengine_godot_GodotLib_registerPackFd([[:space:]]|$)'
+          readelf -Ws --dyn-syms "${SO_FILE}" | grep -E 'FUNC[[:space:]]+GLOBAL[[:space:]]+DEFAULT[[:space:]]+[0-9]+[[:space:]]+Java_org_godotengine_godot_GodotLib_clearPackFds([[:space:]]|$)'
+          javap -cp "${VERIFY_DIR}/classes.jar" -p org.godotengine.godot.GodotLib | grep -F "public static native boolean registerPackFd(java.lang.String, int);"
+          javap -cp "${VERIFY_DIR}/classes.jar" -p org.godotengine.godot.GodotLib | grep -F "public static native void clearPackFds();"
+          javap -cp "${VERIFY_DIR}/classes.jar" -p org.godotengine.godot.GodotIO | grep -F "public static void setUserDataDirOverride(java.lang.String);"
+          javap -cp "${VERIFY_DIR}/classes.jar" -p org.godotengine.godot.GodotIO | grep -F "public static java.lang.String getUserDataDirOverride();"
+          javap -cp "${VERIFY_DIR}/classes.jar" -p org.godotengine.godot.GodotIO | grep -F "public static void setResDataOverlayDir(java.lang.String);"
+          javap -cp "${VERIFY_DIR}/classes.jar" -p org.godotengine.godot.GodotIO | grep -F "public static java.lang.String getResDataOverlayDir();"
+          javap -cp "${VERIFY_DIR}/classes.jar" -p org.godotengine.godot.GodotIO | grep -F "public java.lang.String getResDataOverlayDirVerified();"
+          sha256sum "${AAR_FILE}" > SHA256SUMS-godot3x.txt
+          cat SHA256SUMS-godot3x.txt
+          sha256sum -c SHA256SUMS-godot3x.txt
+
+      - name: Upload Godot 3.6.3 ARM64 AAR artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: godot-3.6.3-narabox-1c-android-arm64-aar
+          path: |
+            artifacts/godot-lib.3.6.3-narabox-1c.template_release.aar
+            artifacts/SHA256SUMS-godot3x.txt
+          if-no-files-found: error
+
+  build-effekseer-arm64:
+    name: Build EffekseerForGodot3 Android ARM64 GDNative Library
+    if: ${{ inputs.build_effekseer == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      EFFEKSEER_GODOT_COMMIT_SHA: 2bab82b460768848d6eadf0210f679d9b8fd4f39
+      GODOT_CPP_COMMIT_SHA: 76d6ad5d8db23b086b175d785812744d2bacf62a
+      GODOT_HEADERS_COMMIT_SHA: 9e4dd67f928d7ae4e8d8bd77dce2219065a30b9a
+      EFFEKSEER_CORE_COMMIT_SHA: 0ecc57947def3d30a7417412f384c122fc09af2a
+      ANDROID_NDK_VERSION: 29.0.14206865
+      SCONS_VERSION: 4.8.1
+    steps:
+      - name: Checkout CI repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Disk usage before cleanup:"
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup
+          ANDROID_SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ -d "${ANDROID_SDK_DIR}/ndk" ]; then
+            sudo find "${ANDROID_SDK_DIR}/ndk" -mindepth 1 -maxdepth 1 ! -name "${ANDROID_NDK_VERSION}" -exec rm -rf {} +
+          fi
+          sudo rm -rf "${ANDROID_SDK_DIR}/system-images" "${ANDROID_SDK_DIR}/add-ons" "${ANDROID_SDK_DIR}/extras" "${ANDROID_SDK_DIR}/ndk-bundle"
+          sudo chown -R "$(id -u):$(id -g)" "${ANDROID_SDK_DIR}"
+          echo "Disk usage after cleanup:"
+          df -h
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Install SCons
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir "scons==${SCONS_VERSION}"
+          scons --version
+
+      - name: Ensure required Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ANDROID_SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="${ANDROID_SDK_DIR}/cmdline-tools/latest/bin/sdkmanager"
+          test -x "${SDKMANAGER}"
+          (set +o pipefail; yes | "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_DIR}" --licenses > /dev/null) || true
+          "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_DIR}" "ndk;${ANDROID_NDK_VERSION}"
+          NDK_DIR="${ANDROID_SDK_DIR}/ndk/${ANDROID_NDK_VERSION}"
+          test -d "${NDK_DIR}"
+          echo "ANDROID_HOME=${ANDROID_SDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK=${NDK_DIR}" >> "${GITHUB_ENV}"
+
+      - name: Shallow-fetch pinned EffekseerForGodot3 and submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p effekseer artifacts
+          git -C effekseer init
+          git -C effekseer remote add origin https://github.com/effekseer/EffekseerForGodot3.git
+          git -C effekseer fetch --depth 1 origin "${EFFEKSEER_GODOT_COMMIT_SHA}"
+          git -C effekseer checkout --detach FETCH_HEAD
+          test "$(git -C effekseer rev-parse HEAD)" = "${EFFEKSEER_GODOT_COMMIT_SHA}"
+
+          mkdir -p effekseer/Dev/Cpp/godot-cpp
+          git -C effekseer/Dev/Cpp/godot-cpp init
+          git -C effekseer/Dev/Cpp/godot-cpp remote add origin https://github.com/godotengine/godot-cpp.git
+          git -C effekseer/Dev/Cpp/godot-cpp fetch --depth 1 origin "${GODOT_CPP_COMMIT_SHA}"
+          git -C effekseer/Dev/Cpp/godot-cpp checkout --detach FETCH_HEAD
+          test "$(git -C effekseer/Dev/Cpp/godot-cpp rev-parse HEAD)" = "${GODOT_CPP_COMMIT_SHA}"
+
+          mkdir -p effekseer/Dev/Cpp/godot-cpp/godot-headers
+          git -C effekseer/Dev/Cpp/godot-cpp/godot-headers init
+          git -C effekseer/Dev/Cpp/godot-cpp/godot-headers remote add origin https://github.com/godotengine/godot-headers.git
+          git -C effekseer/Dev/Cpp/godot-cpp/godot-headers fetch --depth 1 origin "${GODOT_HEADERS_COMMIT_SHA}"
+          git -C effekseer/Dev/Cpp/godot-cpp/godot-headers checkout --detach FETCH_HEAD
+          test "$(git -C effekseer/Dev/Cpp/godot-cpp/godot-headers rev-parse HEAD)" = "${GODOT_HEADERS_COMMIT_SHA}"
+
+          mkdir -p effekseer/Dev/Effekseer
+          git -C effekseer/Dev/Effekseer init
+          git -C effekseer/Dev/Effekseer remote add origin https://github.com/effekseer/Effekseer.git
+          git -C effekseer/Dev/Effekseer fetch --depth 1 origin "${EFFEKSEER_CORE_COMMIT_SHA}"
+          git -C effekseer/Dev/Effekseer checkout --detach FETCH_HEAD
+          test "$(git -C effekseer/Dev/Effekseer rev-parse HEAD)" = "${EFFEKSEER_CORE_COMMIT_SHA}"
+
+      - name: Verify and apply Effekseer Android ARM64 patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C effekseer apply --check "${GITHUB_WORKSPACE}/patches/effekseer-godot3-android-arm64.patch"
+          git -C effekseer apply "${GITHUB_WORKSPACE}/patches/effekseer-godot3-android-arm64.patch"
+          git -C effekseer status --short
+          git -C effekseer diff --stat
+
+      - name: Generate godot-cpp bindings and build Effekseer ARM64 library
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd effekseer/Dev/Cpp/godot-cpp
+            python3 -c "import binding_generator; binding_generator.generate_bindings('godot-headers/api.json', False)"
+          )
+          cd effekseer/Dev/Cpp
+          scons -j"$(nproc)" platform=android android_arch=arm64v8 target=release android_api_level=21 ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT}"
+          cp bin/libeffekseer.android-arm64v8.so "${GITHUB_WORKSPACE}/artifacts/libeffekseer.so"
+          test -s "${GITHUB_WORKSPACE}/artifacts/libeffekseer.so"
+
+      - name: Verify ELF architecture, GDNative exports, NEEDED libraries, and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Disk usage after build:"
+          df -h
+          cd artifacts
+          SO_FILE="libeffekseer.so"
+          readelf -h "${SO_FILE}"
+          readelf -h "${SO_FILE}" | grep -F "AArch64"
+          for SYM in godot_gdnative_init godot_gdnative_terminate godot_nativescript_init EffekseerGodot_gdnative_init EffekseerGodot_gdnative_terminate EffekseerGodot_nativescript_init; do
+            nm -D --defined-only "${SO_FILE}" | grep -E "[[:space:]]T[[:space:]]+${SYM}$"
+            readelf -Ws --dyn-syms "${SO_FILE}" | grep -E "FUNC[[:space:]]+GLOBAL[[:space:]]+DEFAULT[[:space:]]+[0-9]+[[:space:]]+${SYM}([[:space:]]|$)"
+          done
+          NEEDED_LIBS="$(readelf -d "${SO_FILE}" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p')"
+          echo "NEEDED shared libraries:"
+          echo "${NEEDED_LIBS}"
+          test -n "${NEEDED_LIBS}"
+          while IFS= read -r LIB_NAME; do
+            test -n "${LIB_NAME}"
+            echo "${LIB_NAME}" | grep -Eq '^(libc|libm|libdl|liblog|libGLESv[23]|libEGL|libc\+\+_shared|libz)\.so$'
+          done <<< "${NEEDED_LIBS}"
+          sha256sum "${SO_FILE}" > SHA256SUMS-effekseer.txt
+          cat SHA256SUMS-effekseer.txt
+          sha256sum -c SHA256SUMS-effekseer.txt
+
+      - name: Upload Effekseer ARM64 artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: effekseer-godot3-android-arm64
+          path: |
+            artifacts/libeffekseer.so
+            artifacts/SHA256SUMS-effekseer.txt
+          if-no-files-found: error

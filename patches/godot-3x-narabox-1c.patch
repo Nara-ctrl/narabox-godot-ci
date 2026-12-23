@@ -1,0 +1,2060 @@
+diff --git a/core/io/dir_access_res_overlay.cpp b/core/io/dir_access_res_overlay.cpp
+new file mode 100644
+index 0000000..1c5f9d2
+--- /dev/null
++++ b/core/io/dir_access_res_overlay.cpp
+@@ -0,0 +1,274 @@
++#include "dir_access_res_overlay.h"
++
++#include "core/io/file_access_pack.h"
++#include "core/io/res_data_overlay.h"
++#include "core/set.h"
++
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++#include <dirent.h>
++#include <sys/stat.h>
++#endif
++
++String DirAccessResOverlay::_resolve_res_target(const String &p_path) const {
++	if (p_path.empty() || p_path == ".") {
++		return current_res_dir;
++	}
++	if (p_path.find("\\") != -1) {
++		return String();
++	}
++	if (p_path.begins_with("res://")) {
++		return p_path;
++	}
++	if (p_path == "..") {
++		if (current_res_dir == "res://data") {
++			return String();
++		}
++		int slash = current_res_dir.rfind("/");
++		if (slash <= 5) {
++			return String();
++		}
++		return current_res_dir.substr(0, slash);
++	}
++	if (p_path.is_rel_path()) {
++		return current_res_dir.plus_file(p_path);
++	}
++	return String();
++}
++
++Error DirAccessResOverlay::list_dir_begin() {
++	list_dirs.clear();
++	list_files.clear();
++
++	String fs_path;
++	bool rejected = false;
++	if (!narabox::ResDataOverlay::resolve_confined_fs_path(current_res_dir, fs_path, false, true, rejected)) {
++		return ERR_CANT_OPEN;
++	}
++
++	Set<String> seen_dirs;
++	Set<String> seen_files;
++	bool opened_any = false;
++
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++	CharString cs = fs_path.utf8();
++	DIR *dir_stream = ::opendir(cs.get_data());
++	if (dir_stream) {
++		opened_any = true;
++		while (dirent *entry = ::readdir(dir_stream)) {
++			String name;
++			name.parse_utf8(entry->d_name);
++			if (name == "." || name == "..") {
++				continue;
++			}
++			String child_fs = fs_path.plus_file(name);
++			CharString child_cs = child_fs.utf8();
++			struct stat st = {};
++			if (::lstat(child_cs.get_data(), &st) != 0 || S_ISLNK(st.st_mode)) {
++				continue;
++			}
++			if (S_ISDIR(st.st_mode)) {
++				if (!seen_dirs.has(name)) {
++					seen_dirs.insert(name);
++					list_dirs.push_back(name);
++				}
++			} else if (S_ISREG(st.st_mode)) {
++				if (!seen_files.has(name)) {
++					seen_files.insert(name);
++					list_files.push_back(name);
++				}
++			}
++		}
++		::closedir(dir_stream);
++	}
++#endif
++
++	if (PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled()) {
++		DirAccess *pack_da = PackedData::get_singleton()->try_open_directory(current_res_dir);
++		if (pack_da) {
++			opened_any = true;
++			if (pack_da->list_dir_begin() == OK) {
++				String next = pack_da->get_next();
++				while (!next.empty()) {
++					if (next != "." && next != "..") {
++						if (pack_da->current_is_dir()) {
++							if (!seen_dirs.has(next)) {
++								seen_dirs.insert(next);
++								list_dirs.push_back(next);
++							}
++						} else {
++							if (!seen_files.has(next)) {
++								seen_files.insert(next);
++								list_files.push_back(next);
++							}
++						}
++					}
++					next = pack_da->get_next();
++				}
++				pack_da->list_dir_end();
++			}
++			memdelete(pack_da);
++		}
++	}
++
++	return opened_any ? OK : ERR_CANT_OPEN;
++}
++
++String DirAccessResOverlay::get_next() {
++	if (list_dirs.size()) {
++		cdir = true;
++		String d = list_dirs.front()->get();
++		list_dirs.pop_front();
++		return d;
++	}
++	if (list_files.size()) {
++		cdir = false;
++		String f = list_files.front()->get();
++		list_files.pop_front();
++		return f;
++	}
++	return String();
++}
++
++bool DirAccessResOverlay::current_is_dir() const {
++	return cdir;
++}
++
++bool DirAccessResOverlay::current_is_hidden() const {
++	return false;
++}
++
++void DirAccessResOverlay::list_dir_end() {
++	list_dirs.clear();
++	list_files.clear();
++}
++
++int DirAccessResOverlay::get_drive_count() {
++	return 0;
++}
++
++String DirAccessResOverlay::get_drive(int p_drive) {
++	(void)p_drive;
++	return "";
++}
++
++Error DirAccessResOverlay::change_dir(String p_dir) {
++	String target = _resolve_res_target(p_dir);
++	if (target.empty()) {
++		return ERR_INVALID_PARAMETER;
++	}
++	String fs_path;
++	bool rejected = false;
++	if (!narabox::ResDataOverlay::resolve_confined_fs_path(target, fs_path, false, true, rejected)) {
++		return ERR_INVALID_PARAMETER;
++	}
++	bool exists = narabox::ResDataOverlay::real_dir_exists(fs_path);
++	if (!exists && PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled()) {
++		exists = PackedData::get_singleton()->has_directory(target);
++	}
++	if (!exists) {
++		return ERR_INVALID_PARAMETER;
++	}
++	String normalized = target;
++	while (normalized.length() > 10 && normalized.ends_with("/")) {
++		normalized = normalized.substr(0, normalized.length() - 1);
++	}
++	current_res_dir = normalized;
++	return OK;
++}
++
++String DirAccessResOverlay::get_current_dir() {
++	return current_res_dir;
++}
++
++bool DirAccessResOverlay::file_exists(String p_file) {
++	String target = _resolve_res_target(p_file);
++	if (target.empty()) {
++		return false;
++	}
++	String fs_path;
++	bool rejected = false;
++	if (!narabox::ResDataOverlay::resolve_confined_fs_path(target, fs_path, false, false, rejected)) {
++		return false;
++	}
++	if (narabox::ResDataOverlay::regular_file_exists(fs_path)) {
++		return true;
++	}
++	if (PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled()) {
++		return PackedData::get_singleton()->has_path(target);
++	}
++	return false;
++}
++
++bool DirAccessResOverlay::dir_exists(String p_dir) {
++	String target = _resolve_res_target(p_dir);
++	if (target.empty()) {
++		return false;
++	}
++	String fs_path;
++	bool rejected = false;
++	if (!narabox::ResDataOverlay::resolve_confined_fs_path(target, fs_path, false, true, rejected)) {
++		return false;
++	}
++	if (narabox::ResDataOverlay::real_dir_exists(fs_path)) {
++		return true;
++	}
++	if (PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled()) {
++		return PackedData::get_singleton()->has_directory(target);
++	}
++	return false;
++}
++
++Error DirAccessResOverlay::make_dir(String p_dir) {
++	String target = _resolve_res_target(p_dir);
++	if (target.empty()) {
++		return ERR_FILE_BAD_PATH;
++	}
++	bool parent_in_pack = false;
++	String parent_dir = target.get_base_dir();
++	if (PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled() && !parent_dir.empty()) {
++		parent_in_pack = PackedData::get_singleton()->has_directory(parent_dir);
++	}
++	return narabox::ResDataOverlay::make_dir_confined(target, parent_in_pack);
++}
++
++Error DirAccessResOverlay::make_dir_recursive(String p_dir) {
++	String target = _resolve_res_target(p_dir);
++	if (target.empty()) {
++		return ERR_FILE_BAD_PATH;
++	}
++	return narabox::ResDataOverlay::make_dir_confined(target, true);
++}
++
++Error DirAccessResOverlay::rename(String p_from, String p_to) {
++	String from_target = _resolve_res_target(p_from);
++	String to_target = _resolve_res_target(p_to);
++	if (from_target.empty() || to_target.empty()) {
++		return ERR_FILE_BAD_PATH;
++	}
++	return narabox::ResDataOverlay::rename_confined(from_target, to_target);
++}
++
++Error DirAccessResOverlay::remove(String p_name) {
++	String target = _resolve_res_target(p_name);
++	if (target.empty()) {
++		return ERR_FILE_BAD_PATH;
++	}
++	return narabox::ResDataOverlay::remove_confined(target);
++}
++
++uint64_t DirAccessResOverlay::get_space_left() {
++	return 0;
++}
++
++String DirAccessResOverlay::get_filesystem_type() const {
++	return "RES_OVERLAY";
++}
++
++DirAccessResOverlay::DirAccessResOverlay() {
++	current_res_dir = "res://data";
++	cdir = false;
++}
++
++DirAccessResOverlay::~DirAccessResOverlay() {
++	list_dir_end();
++}
+diff --git a/core/io/dir_access_res_overlay.h b/core/io/dir_access_res_overlay.h
+new file mode 100644
+index 0000000..058647e
+--- /dev/null
++++ b/core/io/dir_access_res_overlay.h
+@@ -0,0 +1,55 @@
++#ifndef DIR_ACCESS_RES_OVERLAY_H
++#define DIR_ACCESS_RES_OVERLAY_H
++
++#include "core/list.h"
++#include "core/os/dir_access.h"
++
++class DirAccessResOverlay : public DirAccess {
++	String current_res_dir;
++	List<String> list_dirs;
++	List<String> list_files;
++	bool cdir;
++
++	String _resolve_res_target(const String &p_path) const;
++
++public:
++	virtual Error list_dir_begin() override;
++	virtual String get_next() override;
++	virtual bool current_is_dir() const override;
++	virtual bool current_is_hidden() const override;
++	virtual void list_dir_end() override;
++
++	virtual int get_drive_count() override;
++	virtual String get_drive(int p_drive) override;
++
++	virtual Error change_dir(String p_dir) override;
++	virtual String get_current_dir() override;
++
++	virtual bool file_exists(String p_file) override;
++	virtual bool dir_exists(String p_dir) override;
++
++	virtual Error make_dir(String p_dir) override;
++	virtual Error make_dir_recursive(String p_dir) override;
++
++	virtual Error rename(String p_from, String p_to) override;
++	virtual Error remove(String p_name) override;
++
++	virtual bool is_link(String p_file) override {
++		(void)p_file;
++		return false;
++	}
++	virtual String read_link(String p_file) override { return p_file; }
++	virtual Error create_link(String p_source, String p_target) override {
++		(void)p_source;
++		(void)p_target;
++		return ERR_UNAVAILABLE;
++	}
++
++	virtual uint64_t get_space_left() override;
++	virtual String get_filesystem_type() const override;
++
++	DirAccessResOverlay();
++	virtual ~DirAccessResOverlay() override;
++};
++
++#endif
+diff --git a/core/io/file_access_pack.cpp b/core/io/file_access_pack.cpp
+index 809845d..fb91e26 100644
+--- a/core/io/file_access_pack.cpp
++++ b/core/io/file_access_pack.cpp
+@@ -32,2 +32,4 @@
+ 
++#include "core/io/file_access_pread_fd.h"
++#include "core/io/res_data_overlay.h"
+ #include "core/os/os.h"
+@@ -36,2 +38,6 @@
+ #include <stdio.h>
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++#include <dirent.h>
++#include <sys/stat.h>
++#endif
+ 
+@@ -128,3 +134,10 @@ PackedData::~PackedData() {
+ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, uint64_t p_offset) {
+-	FileAccess *f = FileAccess::open(p_path, FileAccess::READ);
++	String effective_path = p_path;
++	if (!p_path.begins_with("naraboxfd://")) {
++		String fd_path;
++		if (FileAccessPreadFd::resolve_registered_sidecar_path(p_path, fd_path)) {
++			effective_path = fd_path;
++		}
++	}
++	FileAccess *f = FileAccess::open(effective_path, FileAccess::READ);
+ 	if (!f) {
+@@ -197,2 +210,47 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files,
+ 
++	if (!pck_header_found && p_offset == 0) {
++		uint64_t file_len = f->get_len();
++		if (file_len >= 0x40) {
++			f->seek(0);
++			if (f->get_16() == 0x5A4D) {
++				f->seek(0x3c);
++				uint32_t pe_pos = f->get_32();
++				if (uint64_t(pe_pos) + 24 <= file_len) {
++					f->seek(pe_pos);
++					if (f->get_32() == 0x00004550) {
++						f->seek(uint64_t(pe_pos) + 6);
++						uint16_t num_sections = f->get_16();
++						f->seek(uint64_t(pe_pos) + 20);
++						uint16_t opt_header_size = f->get_16();
++						uint64_t section_table_pos = uint64_t(pe_pos) + 24 + uint64_t(opt_header_size);
++						if (num_sections <= 96 && section_table_pos <= file_len && uint64_t(num_sections) * 40 <= file_len - section_table_pos) {
++							for (uint16_t i = 0; i < num_sections && !pck_header_found; i++) {
++								uint64_t section_header_pos = section_table_pos + uint64_t(i) * 40;
++								f->seek(section_header_pos);
++								uint8_t section_name[9];
++								if (f->get_buffer(section_name, 8) != 8) {
++									break;
++								}
++								section_name[8] = '\0';
++								if (section_name[0] == 'p' && section_name[1] == 'c' && section_name[2] == 'k' && section_name[3] == '\0') {
++									f->seek(section_header_pos + 20);
++									uint64_t pck_off = f->get_32();
++									if (pck_off > 0 && pck_off + 4 <= file_len) {
++										for (uint64_t align = 0; align < 8 && pck_off + align + 4 <= file_len; align++) {
++											f->seek(pck_off + align);
++											if (f->get_32() == PACK_HEADER_MAGIC) {
++												pck_header_found = true;
++												break;
++											}
++										}
++									}
++								}
++							}
++						}
++					}
++				}
++			}
++		}
++	}
++
+ 	if (!pck_header_found) {
+@@ -240,3 +298,3 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files,
+ 		f->get_buffer(md5, 16);
+-		PackedData::get_singleton()->add_path(p_path, path, ofs + p_offset, size, md5, this, p_replace_files);
++		PackedData::get_singleton()->add_path(effective_path, path, ofs + p_offset, size, md5, this, p_replace_files);
+ 	};
+@@ -387,2 +445,39 @@ Error DirAccessPack::list_dir_begin() {
+ 
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++	if (narabox::ResDataOverlay::is_enabled()) {
++		String cur_res = get_current_dir();
++		String overlay_fs_path;
++		bool rejected = false;
++		if (narabox::ResDataOverlay::resolve_confined_fs_path(cur_res, overlay_fs_path, false, true, rejected)) {
++			CharString cs = overlay_fs_path.utf8();
++			DIR *dir_stream = ::opendir(cs.get_data());
++			if (dir_stream) {
++				while (dirent *entry = ::readdir(dir_stream)) {
++					String name;
++					name.parse_utf8(entry->d_name);
++					if (name == "." || name == "..") {
++						continue;
++					}
++					String child_fs = overlay_fs_path.plus_file(name);
++					CharString child_cs = child_fs.utf8();
++					struct stat st = {};
++					if (::lstat(child_cs.get_data(), &st) != 0 || S_ISLNK(st.st_mode)) {
++						continue;
++					}
++					if (S_ISDIR(st.st_mode)) {
++						if (!current->subdirs.has(name)) {
++							list_dirs.push_back(name);
++						}
++					} else if (S_ISREG(st.st_mode)) {
++						if (!current->files.has(name)) {
++							list_files.push_back(name);
++						}
++					}
++				}
++				::closedir(dir_stream);
++			}
++		}
++	}
++#endif
++
+ 	return OK;
+@@ -499,3 +594,29 @@ String DirAccessPack::get_current_dir() {
+ 
++static String _narabox_pack_res_path(DirAccessPack *p_self, const String &p_path) {
++	if (p_path.begins_with("res://")) {
++		return p_path;
++	}
++	if (p_path.is_rel_path()) {
++		return p_self->get_current_dir().plus_file(p_path);
++	}
++	return p_path;
++}
++
+ bool DirAccessPack::file_exists(String p_file) {
++	String res_target = _narabox_pack_res_path(this, p_file);
++	String fd_path;
++	if (!res_target.begins_with("naraboxfd://") && FileAccessPreadFd::resolve_registered_sidecar_path(res_target, fd_path)) {
++		return true;
++	}
++	if (narabox::ResDataOverlay::is_enabled()) {
++		String overlay_fs_path;
++		bool rejected = false;
++		if (narabox::ResDataOverlay::resolve_confined_fs_path(res_target, overlay_fs_path, false, false, rejected)) {
++			if (narabox::ResDataOverlay::regular_file_exists(overlay_fs_path)) {
++				return true;
++			}
++		} else if (rejected) {
++			return false;
++		}
++	}
+ 	p_file = fix_path(p_file);
+@@ -510,2 +631,14 @@ bool DirAccessPack::file_exists(String p_file) {
+ bool DirAccessPack::dir_exists(String p_dir) {
++	if (narabox::ResDataOverlay::is_enabled()) {
++		String res_target = _narabox_pack_res_path(this, p_dir);
++		String overlay_fs_path;
++		bool rejected = false;
++		if (narabox::ResDataOverlay::resolve_confined_fs_path(res_target, overlay_fs_path, false, true, rejected)) {
++			if (narabox::ResDataOverlay::real_dir_exists(overlay_fs_path)) {
++				return true;
++			}
++		} else if (rejected) {
++			return false;
++		}
++	}
+ 	p_dir = fix_path(p_dir);
+@@ -516,2 +649,13 @@ bool DirAccessPack::dir_exists(String p_dir) {
+ Error DirAccessPack::make_dir(String p_dir) {
++	if (narabox::ResDataOverlay::is_enabled()) {
++		String res_target = _narabox_pack_res_path(this, p_dir);
++		if (narabox::ResDataOverlay::is_res_data_candidate(res_target)) {
++			bool parent_in_pack = false;
++			String parent_dir = res_target.get_base_dir();
++			if (PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled() && !parent_dir.empty()) {
++				parent_in_pack = PackedData::get_singleton()->has_directory(parent_dir);
++			}
++			return narabox::ResDataOverlay::make_dir_confined(res_target, parent_in_pack);
++		}
++	}
+ 	return ERR_UNAVAILABLE;
+@@ -520,2 +664,9 @@ Error DirAccessPack::make_dir(String p_dir) {
+ Error DirAccessPack::rename(String p_from, String p_to) {
++	if (narabox::ResDataOverlay::is_enabled()) {
++		String from_target = _narabox_pack_res_path(this, p_from);
++		String to_target = _narabox_pack_res_path(this, p_to);
++		if (narabox::ResDataOverlay::is_res_data_candidate(from_target) && narabox::ResDataOverlay::is_res_data_candidate(to_target)) {
++			return narabox::ResDataOverlay::rename_confined(from_target, to_target);
++		}
++	}
+ 	return ERR_UNAVAILABLE;
+@@ -523,2 +674,8 @@ Error DirAccessPack::rename(String p_from, String p_to) {
+ Error DirAccessPack::remove(String p_name) {
++	if (narabox::ResDataOverlay::is_enabled()) {
++		String res_target = _narabox_pack_res_path(this, p_name);
++		if (narabox::ResDataOverlay::is_res_data_candidate(res_target)) {
++			return narabox::ResDataOverlay::remove_confined(res_target);
++		}
++	}
+ 	return ERR_UNAVAILABLE;
+diff --git a/core/io/file_access_pread_fd.cpp b/core/io/file_access_pread_fd.cpp
+new file mode 100644
+index 0000000..1f07eaf
+--- /dev/null
++++ b/core/io/file_access_pread_fd.cpp
+@@ -0,0 +1,229 @@
++#include "file_access_pread_fd.h"
++
++#include <limits>
++
++bool FileAccessPreadFd::_to_ascii_slot(const String &p_slot, std::string &r_ascii) {
++	r_ascii.clear();
++	int len = p_slot.length();
++	if (len <= 0 || static_cast<size_t>(len) > narabox::PreadFdRegistry::MAX_SLOT_NAME_LEN) {
++		return false;
++	}
++	r_ascii.reserve(static_cast<size_t>(len));
++	for (int i = 0; i < len; i++) {
++		uint32_t c = static_cast<uint32_t>(p_slot[i]);
++		if (c == 0 || c > 0x7fU) {
++			r_ascii.clear();
++			return false;
++		}
++		r_ascii.push_back(static_cast<char>(c));
++	}
++	if (!narabox::PreadFdRegistry::is_valid_slot_name(r_ascii.c_str())) {
++		r_ascii.clear();
++		return false;
++	}
++	return true;
++}
++
++bool FileAccessPreadFd::_extract_slot_name(const String &p_path, std::string &r_slot_name) {
++	r_slot_name.clear();
++	if (!p_path.begins_with(scheme_prefix())) {
++		return false;
++	}
++	int prefix_len = 12;
++	if (p_path.length() <= prefix_len) {
++		return false;
++	}
++	return _to_ascii_slot(p_path.substr(prefix_len, p_path.length() - prefix_len), r_slot_name);
++}
++
++bool FileAccessPreadFd::is_valid_slot_name(const String &p_slot_name) {
++	std::string ascii;
++	return _to_ascii_slot(p_slot_name, ascii);
++}
++
++bool FileAccessPreadFd::register_fd(const char *p_slot_name, int p_fd) {
++	return narabox::PreadFdRegistry::register_fd(p_slot_name, p_fd);
++}
++
++void FileAccessPreadFd::clear_fds() {
++	narabox::PreadFdRegistry::clear_fds();
++}
++
++bool FileAccessPreadFd::slot_exists(const String &p_fd_path) {
++	std::string slot_name;
++	if (!_extract_slot_name(p_fd_path, slot_name)) {
++		return false;
++	}
++	return narabox::PreadFdRegistry::has_slot(slot_name.c_str());
++}
++
++bool FileAccessPreadFd::resolve_registered_sidecar_path(const String &p_path, String &r_fd_path) {
++	String candidate;
++	if (p_path.begins_with("res://")) {
++		candidate = p_path.substr(6, p_path.length() - 6);
++	} else if (p_path.find("/") == -1 && p_path.find("\\") == -1 && p_path.find(":") == -1) {
++		candidate = p_path;
++	} else {
++		return false;
++	}
++
++	std::string slot_ascii;
++	if (!_to_ascii_slot(candidate, slot_ascii)) {
++		return false;
++	}
++	if (!narabox::PreadFdRegistry::has_slot(slot_ascii.c_str())) {
++		return false;
++	}
++	r_fd_path = String(scheme_prefix()) + candidate;
++	return true;
++}
++
++Error FileAccessPreadFd::_open(const String &p_path, int p_mode_flags) {
++	close();
++
++	if (p_mode_flags != READ) {
++		last_error = ERR_UNAVAILABLE;
++		return ERR_UNAVAILABLE;
++	}
++
++	std::string slot_name;
++	if (!_extract_slot_name(p_path, slot_name)) {
++		last_error = ERR_FILE_BAD_PATH;
++		return ERR_FILE_BAD_PATH;
++	}
++
++	std::shared_ptr<narabox::PreadFdRegistry::FdEntry> found = narabox::PreadFdRegistry::lookup(slot_name.c_str());
++	if (!found) {
++		last_error = ERR_FILE_NOT_FOUND;
++		return ERR_FILE_NOT_FOUND;
++	}
++
++	entry = std::move(found);
++	path_src = p_path;
++	pos = 0;
++	eof = false;
++	last_error = OK;
++	return OK;
++}
++
++bool FileAccessPreadFd::is_open() const {
++	return entry != nullptr;
++}
++
++String FileAccessPreadFd::get_path() const {
++	return path_src;
++}
++
++String FileAccessPreadFd::get_path_absolute() const {
++	return path_src;
++}
++
++void FileAccessPreadFd::seek(uint64_t p_position) {
++	ERR_FAIL_COND_MSG(!entry, "File must be opened before use.");
++	pos = p_position;
++	eof = (pos > entry->length);
++	last_error = eof ? ERR_FILE_EOF : OK;
++}
++
++void FileAccessPreadFd::seek_end(int64_t p_position) {
++	ERR_FAIL_COND_MSG(!entry, "File must be opened before use.");
++	uint64_t target = 0;
++	if (p_position < 0) {
++		uint64_t abs_offset = static_cast<uint64_t>(-(p_position + 1)) + 1;
++		if (abs_offset > entry->length) {
++			target = 0;
++		} else {
++			target = entry->length - abs_offset;
++		}
++	} else {
++		uint64_t add_offset = static_cast<uint64_t>(p_position);
++		if (add_offset > std::numeric_limits<uint64_t>::max() - entry->length) {
++			target = std::numeric_limits<uint64_t>::max();
++		} else {
++			target = entry->length + add_offset;
++		}
++	}
++	seek(target);
++}
++
++uint64_t FileAccessPreadFd::get_position() const {
++	ERR_FAIL_COND_V_MSG(!entry, 0, "File must be opened before use.");
++	return pos;
++}
++
++uint64_t FileAccessPreadFd::get_len() const {
++	ERR_FAIL_COND_V_MSG(!entry, 0, "File must be opened before use.");
++	return entry->length;
++}
++
++bool FileAccessPreadFd::eof_reached() const {
++	return eof;
++}
++
++uint8_t FileAccessPreadFd::get_8() const {
++	uint8_t byte = 0;
++	get_buffer(&byte, 1);
++	return byte;
++}
++
++uint64_t FileAccessPreadFd::get_buffer(uint8_t *p_dst, uint64_t p_length) const {
++	ERR_FAIL_COND_V_MSG(!entry, 0, "File must be opened before use.");
++	ERR_FAIL_COND_V(!p_dst && p_length > 0, 0);
++
++	if (p_length == 0) {
++		return 0;
++	}
++
++	narabox::PreadFdRegistry::ReadStatus status = narabox::PreadFdRegistry::ReadStatus::OK;
++	uint64_t bytes_read = narabox::PreadFdRegistry::read_at(entry, pos, p_dst, p_length, status);
++	pos += bytes_read;
++
++	if (status == narabox::PreadFdRegistry::ReadStatus::EOF_REACHED) {
++		eof = true;
++		last_error = ERR_FILE_EOF;
++	} else if (status == narabox::PreadFdRegistry::ReadStatus::IO_ERROR) {
++		last_error = ERR_FILE_CANT_READ;
++	} else {
++		eof = false;
++		last_error = OK;
++	}
++
++	return bytes_read;
++}
++
++Error FileAccessPreadFd::get_error() const {
++	return last_error;
++}
++
++void FileAccessPreadFd::flush() {
++	ERR_FAIL();
++}
++
++void FileAccessPreadFd::store_8(uint8_t p_dest) {
++	(void)p_dest;
++	last_error = ERR_UNAVAILABLE;
++	ERR_FAIL();
++}
++
++void FileAccessPreadFd::store_buffer(const uint8_t *p_src, uint64_t p_length) {
++	(void)p_src;
++	(void)p_length;
++	last_error = ERR_UNAVAILABLE;
++	ERR_FAIL();
++}
++
++bool FileAccessPreadFd::file_exists(const String &p_name) {
++	return slot_exists(p_name);
++}
++
++void FileAccessPreadFd::close() {
++	entry.reset();
++	path_src = String();
++	pos = 0;
++	eof = false;
++	last_error = OK;
++}
++
++FileAccessPreadFd::~FileAccessPreadFd() {
++	close();
++}
+diff --git a/core/io/file_access_pread_fd.h b/core/io/file_access_pread_fd.h
+new file mode 100644
+index 0000000..a70378e
+--- /dev/null
++++ b/core/io/file_access_pread_fd.h
+@@ -0,0 +1,71 @@
++#ifndef FILE_ACCESS_PREAD_FD_H
++#define FILE_ACCESS_PREAD_FD_H
++
++#include "core/io/pread_fd_registry.h"
++#include "core/os/file_access.h"
++
++#include <memory>
++#include <string>
++
++class FileAccessPreadFd : public FileAccess {
++	std::shared_ptr<narabox::PreadFdRegistry::FdEntry> entry;
++	mutable uint64_t pos = 0;
++	mutable bool eof = false;
++	mutable Error last_error = OK;
++	String path_src;
++
++	static bool _extract_slot_name(const String &p_path, std::string &r_slot_name);
++	static bool _to_ascii_slot(const String &p_slot, std::string &r_ascii);
++
++protected:
++	virtual Error _open(const String &p_path, int p_mode_flags) override;
++	virtual uint64_t _get_modified_time(const String &p_file) override { return 0; }
++
++public:
++	static const char *scheme_prefix() { return "naraboxfd://"; }
++
++	static bool is_valid_slot_name(const String &p_slot_name);
++	static bool register_fd(const char *p_slot_name, int p_fd);
++	static void clear_fds();
++	static bool slot_exists(const String &p_fd_path);
++	static bool resolve_registered_sidecar_path(const String &p_path, String &r_fd_path);
++
++	virtual uint32_t _get_unix_permissions(const String &p_file) override {
++		(void)p_file;
++		return 0;
++	}
++	virtual Error _set_unix_permissions(const String &p_file, uint32_t p_permissions) override {
++		(void)p_file;
++		(void)p_permissions;
++		return ERR_UNAVAILABLE;
++	}
++
++	virtual void close() override;
++	virtual bool is_open() const override;
++
++	virtual String get_path() const override;
++	virtual String get_path_absolute() const override;
++
++	virtual void seek(uint64_t p_position) override;
++	virtual void seek_end(int64_t p_position = 0) override;
++	virtual uint64_t get_position() const override;
++	virtual uint64_t get_len() const override;
++
++	virtual bool eof_reached() const override;
++
++	virtual uint8_t get_8() const override;
++	virtual uint64_t get_buffer(uint8_t *p_dst, uint64_t p_length) const override;
++
++	virtual Error get_error() const override;
++
++	virtual void flush() override;
++	virtual void store_8(uint8_t p_dest) override;
++	virtual void store_buffer(const uint8_t *p_src, uint64_t p_length) override;
++
++	virtual bool file_exists(const String &p_name) override;
++
++	FileAccessPreadFd() = default;
++	virtual ~FileAccessPreadFd() override;
++};
++
++#endif
+diff --git a/core/io/pread_fd_registry.h b/core/io/pread_fd_registry.h
+new file mode 100644
+index 0000000..937e966
+--- /dev/null
++++ b/core/io/pread_fd_registry.h
+@@ -0,0 +1,313 @@
++#ifndef PREAD_FD_REGISTRY_H
++#define PREAD_FD_REGISTRY_H
++
++#include <array>
++#include <cerrno>
++#include <climits>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <memory>
++#include <mutex>
++#include <string>
++
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <unistd.h>
++#endif
++
++namespace narabox {
++
++class PreadFdRegistry {
++public:
++	enum : size_t {
++		MAX_SLOTS = 8,
++		MAX_SLOT_NAME_LEN = 64,
++		MAX_PREAD_CHUNK = 0x7ffff000U
++	};
++
++	struct FdEntry {
++		int fd = -1;
++		uint64_t length = 0;
++
++		FdEntry(int p_fd, uint64_t p_length) :
++				fd(p_fd),
++				length(p_length) {}
++
++		~FdEntry() {
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++			if (fd >= 0) {
++				::close(fd);
++				fd = -1;
++			}
++#endif
++		}
++
++		FdEntry(const FdEntry &) = delete;
++		FdEntry &operator=(const FdEntry &) = delete;
++	};
++
++	enum class ReadStatus {
++		OK,
++		EOF_REACHED,
++		IO_ERROR
++	};
++
++	static bool is_valid_slot_name(const char *p_name) {
++		if (!p_name) {
++			return false;
++		}
++		size_t len = 0;
++		char prev = '\0';
++		while (p_name[len] != '\0') {
++			if (len >= MAX_SLOT_NAME_LEN) {
++				return false;
++			}
++			unsigned char uc = static_cast<unsigned char>(p_name[len]);
++			if (len == 0 && uc == '.') {
++				return false;
++			}
++			bool allowed = (uc >= 'a' && uc <= 'z') ||
++					(uc >= 'A' && uc <= 'Z') ||
++					(uc >= '0' && uc <= '9') ||
++					uc == '.' || uc == '_' || uc == '-';
++			if (!allowed) {
++				return false;
++			}
++			if (uc == '.' && prev == '.') {
++				return false;
++			}
++			prev = static_cast<char>(uc);
++			len++;
++		}
++		return len > 0;
++	}
++
++	static bool register_fd(const char *p_slot_name, int p_fd) {
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++		if (!is_valid_slot_name(p_slot_name) || p_fd < 0) {
++			return false;
++		}
++
++		int fl = ::fcntl(p_fd, F_GETFL);
++		if (fl < 0) {
++			return false;
++		}
++		int accmode = fl & O_ACCMODE;
++		if (accmode != O_RDONLY && accmode != O_RDWR) {
++			return false;
++		}
++
++#if defined(__ANDROID__) || defined(__linux__)
++		static_assert(sizeof(off64_t) >= 8, "64-bit off64_t is required");
++		struct stat64 st = {};
++		if (::fstat64(p_fd, &st) != 0) {
++			return false;
++		}
++		if (!S_ISREG(st.st_mode) || st.st_size < 0) {
++			return false;
++		}
++		off64_t cur_pos = ::lseek64(p_fd, 0, SEEK_CUR);
++		if (cur_pos == static_cast<off64_t>(-1)) {
++			return false;
++		}
++		off64_t end_pos = ::lseek64(p_fd, 0, SEEK_END);
++		if (end_pos < 0) {
++			(void)::lseek64(p_fd, cur_pos, SEEK_SET);
++			return false;
++		}
++		(void)::lseek64(p_fd, cur_pos, SEEK_SET);
++		uint64_t file_size = static_cast<uint64_t>(end_pos);
++		if (file_size == 0 && st.st_size > 0) {
++			file_size = static_cast<uint64_t>(st.st_size);
++		}
++#else
++		static_assert(sizeof(off_t) >= 8, "64-bit off_t is required");
++		struct stat st = {};
++		if (::fstat(p_fd, &st) != 0) {
++			return false;
++		}
++		if (!S_ISREG(st.st_mode) || st.st_size < 0) {
++			return false;
++		}
++		off_t cur_pos = ::lseek(p_fd, 0, SEEK_CUR);
++		if (cur_pos == static_cast<off_t>(-1)) {
++			return false;
++		}
++		off_t end_pos = ::lseek(p_fd, 0, SEEK_END);
++		if (end_pos < 0) {
++			(void)::lseek(p_fd, cur_pos, SEEK_SET);
++			return false;
++		}
++		(void)::lseek(p_fd, cur_pos, SEEK_SET);
++		uint64_t file_size = static_cast<uint64_t>(end_pos);
++		if (file_size == 0 && st.st_size > 0) {
++			file_size = static_cast<uint64_t>(st.st_size);
++		}
++#endif
++
++		int owned_fd = ::fcntl(p_fd, F_DUPFD_CLOEXEC, 0);
++		if (owned_fd < 0) {
++			return false;
++		}
++
++		std::shared_ptr<FdEntry> new_entry = std::make_shared<FdEntry>(owned_fd, file_size);
++		std::string slot_key(p_slot_name);
++		std::shared_ptr<FdEntry> replaced;
++
++		State &state = get_state();
++		{
++			std::lock_guard<std::mutex> lock(state.mutex);
++			int target_index = -1;
++			int empty_index = -1;
++			for (size_t i = 0; i < MAX_SLOTS; i++) {
++				if (state.slots[i].entry && state.slots[i].name == slot_key) {
++					target_index = static_cast<int>(i);
++					break;
++				}
++				if (!state.slots[i].entry && empty_index < 0) {
++					empty_index = static_cast<int>(i);
++				}
++			}
++			if (target_index < 0) {
++				if (empty_index < 0) {
++					return false;
++				}
++				target_index = empty_index;
++			}
++			replaced = std::move(state.slots[target_index].entry);
++			state.slots[target_index].name = std::move(slot_key);
++			state.slots[target_index].entry = std::move(new_entry);
++		}
++		replaced.reset();
++		return true;
++#else
++		(void)p_slot_name;
++		(void)p_fd;
++		return false;
++#endif
++	}
++
++	static void clear_fds() {
++		std::array<std::shared_ptr<FdEntry>, MAX_SLOTS> to_release;
++		State &state = get_state();
++		{
++			std::lock_guard<std::mutex> lock(state.mutex);
++			for (size_t i = 0; i < MAX_SLOTS; i++) {
++				to_release[i] = std::move(state.slots[i].entry);
++				state.slots[i].name.clear();
++			}
++		}
++	}
++
++	static std::shared_ptr<FdEntry> lookup(const char *p_slot_name) {
++		if (!is_valid_slot_name(p_slot_name)) {
++			return nullptr;
++		}
++		std::string slot_key(p_slot_name);
++		State &state = get_state();
++		std::lock_guard<std::mutex> lock(state.mutex);
++		for (size_t i = 0; i < MAX_SLOTS; i++) {
++			if (state.slots[i].entry && state.slots[i].name == slot_key) {
++				return state.slots[i].entry;
++			}
++		}
++		return nullptr;
++	}
++
++	static bool has_slot(const char *p_slot_name) {
++		return lookup(p_slot_name) != nullptr;
++	}
++
++	static uint64_t read_at(const std::shared_ptr<FdEntry> &p_entry, uint64_t p_offset, uint8_t *p_dst, uint64_t p_length, ReadStatus &r_status) {
++		r_status = ReadStatus::OK;
++		if (!p_entry || p_entry->fd < 0) {
++			r_status = ReadStatus::IO_ERROR;
++			return 0;
++		}
++		if (p_length == 0) {
++			return 0;
++		}
++		if (!p_dst) {
++			r_status = ReadStatus::IO_ERROR;
++			return 0;
++		}
++		if (p_offset >= p_entry->length) {
++			r_status = ReadStatus::EOF_REACHED;
++			return 0;
++		}
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++		uint64_t available = p_entry->length - p_offset;
++		uint64_t to_read = p_length;
++		bool hit_eof = false;
++		if (to_read > available) {
++			to_read = available;
++			hit_eof = true;
++		}
++
++		uint64_t total_read = 0;
++		while (total_read < to_read) {
++			uint64_t remaining = to_read - total_read;
++			size_t chunk = remaining > MAX_PREAD_CHUNK ? static_cast<size_t>(MAX_PREAD_CHUNK) : static_cast<size_t>(remaining);
++#if defined(__ANDROID__) || defined(__linux__)
++			if (p_offset + total_read > static_cast<uint64_t>(std::numeric_limits<off64_t>::max())) {
++				r_status = ReadStatus::IO_ERROR;
++				return total_read;
++			}
++			ssize_t n = ::pread64(p_entry->fd, p_dst + total_read, chunk, static_cast<off64_t>(p_offset + total_read));
++#else
++			if (p_offset + total_read > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
++				r_status = ReadStatus::IO_ERROR;
++				return total_read;
++			}
++			ssize_t n = ::pread(p_entry->fd, p_dst + total_read, chunk, static_cast<off_t>(p_offset + total_read));
++#endif
++			if (n > 0) {
++				total_read += static_cast<uint64_t>(n);
++			} else if (n == 0) {
++				hit_eof = true;
++				break;
++			} else {
++				if (errno == EINTR) {
++					continue;
++				}
++				r_status = ReadStatus::IO_ERROR;
++				return total_read;
++			}
++		}
++
++		if (hit_eof) {
++			r_status = ReadStatus::EOF_REACHED;
++		}
++		return total_read;
++#else
++		(void)p_offset;
++		(void)p_dst;
++		r_status = ReadStatus::IO_ERROR;
++		return 0;
++#endif
++	}
++
++private:
++	struct Slot {
++		std::string name;
++		std::shared_ptr<FdEntry> entry;
++	};
++
++	struct State {
++		std::mutex mutex;
++		std::array<Slot, MAX_SLOTS> slots;
++	};
++
++	static State &get_state() {
++		static State state;
++		return state;
++	}
++};
++
++}
++
++#endif
+diff --git a/core/io/res_data_overlay.h b/core/io/res_data_overlay.h
+new file mode 100644
+index 0000000..1b8312e
+--- /dev/null
++++ b/core/io/res_data_overlay.h
+@@ -0,0 +1,464 @@
++#ifndef RES_DATA_OVERLAY_H
++#define RES_DATA_OVERLAY_H
++
++#include <cctype>
++#include <cerrno>
++#include <climits>
++#include <cstddef>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <unistd.h>
++#endif
++
++#ifndef NARABOX_HOST_STANDALONE_TEST
++#include "core/error_list.h"
++#include "core/ustring.h"
++#endif
++
++namespace narabox {
++
++class ResDataOverlay {
++public:
++	enum class MatchKind {
++		NONE,
++		VALID_ROOT,
++		VALID_CHILD,
++		REJECTED_INVALID
++	};
++
++	static bool set_overlay_root(const char *p_canonical_path) {
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++		if (!p_canonical_path || p_canonical_path[0] != '/') {
++			clear_overlay_root();
++			return false;
++		}
++		std::string raw(p_canonical_path);
++		if (raw.find('\\') != std::string::npos || raw.find('\0') != std::string::npos) {
++			clear_overlay_root();
++			return false;
++		}
++		struct stat st = {};
++		if (::lstat(raw.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
++			clear_overlay_root();
++			return false;
++		}
++		char resolved[PATH_MAX];
++		if (!::realpath(raw.c_str(), resolved)) {
++			clear_overlay_root();
++			return false;
++		}
++		std::string clean(resolved);
++		while (clean.size() > 1 && clean.back() == '/') {
++			clean.pop_back();
++		}
++		if (clean.empty() || clean == "/") {
++			clear_overlay_root();
++			return false;
++		}
++		State &state = get_state();
++		std::lock_guard<std::mutex> lock(state.mutex);
++		state.overlay_root = std::move(clean);
++		return true;
++#else
++		(void)p_canonical_path;
++		clear_overlay_root();
++		return false;
++#endif
++	}
++
++	static void clear_overlay_root() {
++		State &state = get_state();
++		std::lock_guard<std::mutex> lock(state.mutex);
++		state.overlay_root.clear();
++	}
++
++	static bool is_enabled() {
++		State &state = get_state();
++		std::lock_guard<std::mutex> lock(state.mutex);
++		return !state.overlay_root.empty();
++	}
++
++	static MatchKind classify_res_data_utf8(const std::string &p_res_path, std::vector<std::string> &r_segments) {
++		r_segments.clear();
++		if (p_res_path.size() < 10) {
++			return MatchKind::NONE;
++		}
++		if (p_res_path.compare(0, 6, "res://") != 0) {
++			return MatchKind::NONE;
++		}
++		bool has_data_prefix = equals_ascii_icase(p_res_path.c_str() + 6, 4, "data");
++		if (!has_data_prefix) {
++			return MatchKind::NONE;
++		}
++		if (p_res_path.size() == 10) {
++			return MatchKind::VALID_ROOT;
++		}
++		char sep = p_res_path[10];
++		if (sep == '\\') {
++			return MatchKind::REJECTED_INVALID;
++		}
++		if (sep != '/') {
++			return MatchKind::NONE;
++		}
++		if (p_res_path.find('\\') != std::string::npos) {
++			return MatchKind::REJECTED_INVALID;
++		}
++		for (size_t i = 0; i < p_res_path.size(); i++) {
++			unsigned char uc = static_cast<unsigned char>(p_res_path[i]);
++			if (uc < 0x20U) {
++				return MatchKind::REJECTED_INVALID;
++			}
++		}
++
++		size_t pos = 11;
++		while (pos < p_res_path.size()) {
++			size_t slash = p_res_path.find('/', pos);
++			size_t end = (slash == std::string::npos) ? p_res_path.size() : slash;
++			if (end > pos) {
++				std::string seg = p_res_path.substr(pos, end - pos);
++				if (seg == "..") {
++					r_segments.clear();
++					return MatchKind::REJECTED_INVALID;
++				}
++				if (seg != ".") {
++					r_segments.push_back(std::move(seg));
++				}
++			}
++			if (slash == std::string::npos) {
++				break;
++			}
++			pos = slash + 1;
++		}
++		return r_segments.empty() ? MatchKind::VALID_ROOT : MatchKind::VALID_CHILD;
++	}
++
++	static bool resolve_confined_utf8(
++			const std::string &p_res_path,
++			std::string &r_fs_path,
++			bool p_create_parents,
++			bool p_allow_root,
++			bool &r_rejected) {
++		r_fs_path.clear();
++		r_rejected = false;
++
++		std::vector<std::string> segments;
++		MatchKind kind = classify_res_data_utf8(p_res_path, segments);
++		if (kind == MatchKind::NONE) {
++			return false;
++		}
++		if (kind == MatchKind::REJECTED_INVALID || (kind == MatchKind::VALID_ROOT && !p_allow_root)) {
++			r_rejected = true;
++			return false;
++		}
++
++		std::string root_copy;
++		{
++			State &state = get_state();
++			std::lock_guard<std::mutex> lock(state.mutex);
++			root_copy = state.overlay_root;
++		}
++		if (root_copy.empty()) {
++			return false;
++		}
++
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++		struct stat root_st = {};
++		if (::lstat(root_copy.c_str(), &root_st) != 0 || S_ISLNK(root_st.st_mode) || !S_ISDIR(root_st.st_mode)) {
++			r_rejected = true;
++			return false;
++		}
++		char root_buf[PATH_MAX];
++		if (!::realpath(root_copy.c_str(), root_buf)) {
++			r_rejected = true;
++			return false;
++		}
++		std::string root_real(root_buf);
++		while (root_real.size() > 1 && root_real.back() == '/') {
++			root_real.pop_back();
++		}
++		std::string root_prefix = root_real + "/";
++
++		std::string cur = root_real + "/data";
++		std::string deepest_existing = root_real;
++
++		struct stat data_st = {};
++		if (::lstat(cur.c_str(), &data_st) != 0) {
++			if (errno != ENOENT) {
++				r_rejected = true;
++				return false;
++			}
++			if (p_create_parents) {
++				if (::mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) {
++					r_rejected = true;
++					return false;
++				}
++				if (::lstat(cur.c_str(), &data_st) != 0 || S_ISLNK(data_st.st_mode) || !S_ISDIR(data_st.st_mode)) {
++					r_rejected = true;
++					return false;
++				}
++				deepest_existing = cur;
++			}
++		} else {
++			if (S_ISLNK(data_st.st_mode) || !S_ISDIR(data_st.st_mode)) {
++				r_rejected = true;
++				return false;
++			}
++			deepest_existing = cur;
++		}
++
++		bool ancestor_missing = (deepest_existing != cur);
++		for (size_t i = 0; i < segments.size(); i++) {
++			bool is_last = (i + 1 == segments.size());
++			cur += "/";
++			cur += segments[i];
++			if (ancestor_missing) {
++				continue;
++			}
++			struct stat st = {};
++			if (::lstat(cur.c_str(), &st) != 0) {
++				if (errno != ENOENT) {
++					r_rejected = true;
++					return false;
++				}
++				if (!is_last && p_create_parents) {
++					if (::mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) {
++						r_rejected = true;
++						return false;
++					}
++					if (::lstat(cur.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
++						r_rejected = true;
++						return false;
++					}
++					deepest_existing = cur;
++				} else {
++					ancestor_missing = true;
++				}
++			} else {
++				if (S_ISLNK(st.st_mode)) {
++					r_rejected = true;
++					return false;
++				}
++				if (!is_last && !S_ISDIR(st.st_mode)) {
++					r_rejected = true;
++					return false;
++				}
++				deepest_existing = cur;
++			}
++		}
++
++		char check_buf[PATH_MAX];
++		if (!::realpath(deepest_existing.c_str(), check_buf)) {
++			r_rejected = true;
++			return false;
++		}
++		std::string verified(check_buf);
++		if (verified != root_real && verified.compare(0, root_prefix.size(), root_prefix) != 0) {
++			r_rejected = true;
++			return false;
++		}
++
++		r_fs_path = std::move(cur);
++		return true;
++#else
++		(void)p_create_parents;
++		return false;
++#endif
++	}
++
++	static bool regular_file_exists_utf8(const std::string &p_fs_path) {
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++		struct stat st = {};
++		return ::lstat(p_fs_path.c_str(), &st) == 0 && !S_ISLNK(st.st_mode) && S_ISREG(st.st_mode);
++#else
++		(void)p_fs_path;
++		return false;
++#endif
++	}
++
++	static bool real_dir_exists_utf8(const std::string &p_fs_path) {
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++		struct stat st = {};
++		return ::lstat(p_fs_path.c_str(), &st) == 0 && !S_ISLNK(st.st_mode) && S_ISDIR(st.st_mode);
++#else
++		(void)p_fs_path;
++		return false;
++#endif
++	}
++
++#ifndef NARABOX_HOST_STANDALONE_TEST
++	static bool is_res_data_candidate(const String &p_path) {
++		std::string utf8;
++		if (!to_utf8_no_nul(p_path, utf8)) {
++			return false;
++		}
++		std::vector<std::string> segments;
++		MatchKind kind = classify_res_data_utf8(utf8, segments);
++		return kind != MatchKind::NONE;
++	}
++
++	static bool resolve_confined_fs_path(
++			const String &p_res_path,
++			String &r_fs_path,
++			bool p_create_parents,
++			bool p_allow_root,
++			bool &r_rejected) {
++		r_fs_path = String();
++		r_rejected = false;
++		std::string utf8;
++		if (!to_utf8_no_nul(p_res_path, utf8)) {
++			if (p_res_path.begins_with("res://") && p_res_path.length() >= 10 && p_res_path.substr(6, 4).nocasecmp_to("data") == 0) {
++				r_rejected = true;
++			}
++			return false;
++		}
++		std::string fs_utf8;
++		if (!resolve_confined_utf8(utf8, fs_utf8, p_create_parents, p_allow_root, r_rejected)) {
++			return false;
++		}
++		r_fs_path.parse_utf8(fs_utf8.c_str(), static_cast<int>(fs_utf8.size()));
++		return true;
++	}
++
++	static bool regular_file_exists(const String &p_fs_path) {
++		CharString cs = p_fs_path.utf8();
++		return regular_file_exists_utf8(std::string(cs.get_data(), static_cast<size_t>(cs.length())));
++	}
++
++	static bool real_dir_exists(const String &p_fs_path) {
++		CharString cs = p_fs_path.utf8();
++		return real_dir_exists_utf8(std::string(cs.get_data(), static_cast<size_t>(cs.length())));
++	}
++
++	static Error make_dir_confined(const String &p_res_path, bool p_recursive) {
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++		String fs_path;
++		bool rejected = false;
++		if (!resolve_confined_fs_path(p_res_path, fs_path, p_recursive, true, rejected)) {
++			return rejected ? ERR_FILE_BAD_PATH : ERR_CANT_CREATE;
++		}
++		CharString cs = fs_path.utf8();
++		struct stat st = {};
++		if (::lstat(cs.get_data(), &st) == 0) {
++			if (S_ISLNK(st.st_mode)) {
++				return ERR_FILE_BAD_PATH;
++			}
++			return S_ISDIR(st.st_mode) ? ERR_ALREADY_EXISTS : ERR_CANT_CREATE;
++		}
++		if (::mkdir(cs.get_data(), 0700) == 0) {
++			return OK;
++		}
++		if (errno == EEXIST) {
++			return ERR_ALREADY_EXISTS;
++		}
++		return ERR_CANT_CREATE;
++#else
++		(void)p_res_path;
++		(void)p_recursive;
++		return ERR_UNAVAILABLE;
++#endif
++	}
++
++	static Error remove_confined(const String &p_res_path) {
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++		String fs_path;
++		bool rejected = false;
++		if (!resolve_confined_fs_path(p_res_path, fs_path, false, false, rejected)) {
++			return rejected ? ERR_FILE_BAD_PATH : FAILED;
++		}
++		CharString cs = fs_path.utf8();
++		struct stat st = {};
++		if (::lstat(cs.get_data(), &st) != 0) {
++			return FAILED;
++		}
++		if (S_ISLNK(st.st_mode)) {
++			return ERR_FILE_BAD_PATH;
++		}
++		if (S_ISDIR(st.st_mode)) {
++			return ::rmdir(cs.get_data()) == 0 ? OK : FAILED;
++		}
++		return ::unlink(cs.get_data()) == 0 ? OK : FAILED;
++#else
++		(void)p_res_path;
++		return ERR_UNAVAILABLE;
++#endif
++	}
++
++	static Error rename_confined(const String &p_from_res, const String &p_to_res) {
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++		String from_fs;
++		String to_fs;
++		bool from_rej = false;
++		bool to_rej = false;
++		if (!resolve_confined_fs_path(p_from_res, from_fs, false, false, from_rej)) {
++			return from_rej ? ERR_FILE_BAD_PATH : FAILED;
++		}
++		if (!resolve_confined_fs_path(p_to_res, to_fs, true, false, to_rej)) {
++			return to_rej ? ERR_FILE_BAD_PATH : FAILED;
++		}
++		CharString from_cs = from_fs.utf8();
++		CharString to_cs = to_fs.utf8();
++		struct stat from_st = {};
++		if (::lstat(from_cs.get_data(), &from_st) != 0 || S_ISLNK(from_st.st_mode)) {
++			return FAILED;
++		}
++		struct stat to_st = {};
++		if (::lstat(to_cs.get_data(), &to_st) == 0 && S_ISLNK(to_st.st_mode)) {
++			return ERR_FILE_BAD_PATH;
++		}
++		return ::rename(from_cs.get_data(), to_cs.get_data()) == 0 ? OK : FAILED;
++#else
++		(void)p_from_res;
++		(void)p_to_res;
++		return ERR_UNAVAILABLE;
++#endif
++	}
++#endif
++
++private:
++	struct State {
++		std::mutex mutex;
++		std::string overlay_root;
++	};
++
++	static State &get_state() {
++		static State state;
++		return state;
++	}
++
++	static bool equals_ascii_icase(const char *p_a, size_t p_len, const char *p_b) {
++		for (size_t i = 0; i < p_len; i++) {
++			unsigned char ca = static_cast<unsigned char>(p_a[i]);
++			unsigned char cb = static_cast<unsigned char>(p_b[i]);
++			if (std::tolower(ca) != std::tolower(cb)) {
++				return false;
++			}
++		}
++		return true;
++	}
++
++#ifndef NARABOX_HOST_STANDALONE_TEST
++	static bool to_utf8_no_nul(const String &p_str, std::string &r_out) {
++		r_out.clear();
++		for (int i = 0; i < p_str.length(); i++) {
++			if (p_str[i] == 0) {
++				return false;
++			}
++		}
++		CharString cs = p_str.utf8();
++		r_out.assign(cs.get_data(), static_cast<size_t>(cs.length()));
++		return true;
++	}
++#endif
++};
++
++}
++
++#endif
+diff --git a/core/os/dir_access.cpp b/core/os/dir_access.cpp
+index bc55bba..a25309f 100644
+--- a/core/os/dir_access.cpp
++++ b/core/os/dir_access.cpp
+@@ -32,2 +32,4 @@
+ 
++#include "core/io/dir_access_res_overlay.h"
++#include "core/io/res_data_overlay.h"
+ #include "core/os/file_access.h"
+@@ -228,3 +230,5 @@ DirAccess *DirAccess::create_for_path(const String &p_path) {
+ 	DirAccess *da = nullptr;
+-	if (p_path.begins_with("res://")) {
++	if (narabox::ResDataOverlay::is_enabled() && narabox::ResDataOverlay::is_res_data_candidate(p_path)) {
++		da = memnew(DirAccessResOverlay);
++	} else if (p_path.begins_with("res://")) {
+ 		da = create(ACCESS_RESOURCES);
+diff --git a/core/os/file_access.cpp b/core/os/file_access.cpp
+index d5a530f..397a137 100644
+--- a/core/os/file_access.cpp
++++ b/core/os/file_access.cpp
+@@ -34,3 +34,5 @@
+ #include "core/io/file_access_pack.h"
++#include "core/io/file_access_pread_fd.h"
+ #include "core/io/marshalls.h"
++#include "core/io/res_data_overlay.h"
+ #include "core/os/os.h"
+@@ -53,2 +55,20 @@ FileAccess *FileAccess::create(AccessType p_access) {
+ bool FileAccess::exists(const String &p_name) {
++	String fd_path;
++	if (!p_name.begins_with("naraboxfd://") && FileAccessPreadFd::resolve_registered_sidecar_path(p_name, fd_path)) {
++		return true;
++	}
++	if (p_name.begins_with("naraboxfd://")) {
++		return FileAccessPreadFd::slot_exists(p_name);
++	}
++	if (narabox::ResDataOverlay::is_enabled()) {
++		String overlay_fs_path;
++		bool rejected = false;
++		if (narabox::ResDataOverlay::resolve_confined_fs_path(p_name, overlay_fs_path, false, false, rejected)) {
++			if (narabox::ResDataOverlay::regular_file_exists(overlay_fs_path)) {
++				return true;
++			}
++		} else if (rejected) {
++			return false;
++		}
++	}
+ 	if (PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled() && PackedData::get_singleton()->has_path(p_name)) {
+@@ -71,3 +91,5 @@ FileAccess *FileAccess::create_for_path(const String &p_path) {
+ 	FileAccess *ret = nullptr;
+-	if (p_path.begins_with("res://")) {
++	if (p_path.begins_with("naraboxfd://")) {
++		ret = memnew(FileAccessPreadFd);
++	} else if (p_path.begins_with("res://")) {
+ 		ret = create(ACCESS_RESOURCES);
+@@ -91,3 +113,79 @@ FileAccess *FileAccess::open(const String &p_path, int p_mode_flags, Error *r_er
+ 	FileAccess *ret = nullptr;
+-	if (!(p_mode_flags & WRITE) && PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled()) {
++	String fd_path;
++	if (p_mode_flags == READ && !p_path.begins_with("naraboxfd://") && FileAccessPreadFd::resolve_registered_sidecar_path(p_path, fd_path)) {
++		ret = memnew(FileAccessPreadFd);
++		Error err = ret->_open(fd_path, p_mode_flags);
++		if (r_error) {
++			*r_error = err;
++		}
++		if (err != OK) {
++			memdelete(ret);
++			ret = nullptr;
++		}
++		return ret;
++	}
++
++	if (narabox::ResDataOverlay::is_enabled()) {
++		String overlay_fs_path;
++		bool rejected = false;
++		bool is_write = (p_mode_flags & WRITE) != 0;
++		if (narabox::ResDataOverlay::resolve_confined_fs_path(p_path, overlay_fs_path, is_write, false, rejected)) {
++			if (is_write) {
++				if (p_mode_flags == READ_WRITE && !narabox::ResDataOverlay::regular_file_exists(overlay_fs_path) && PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled()) {
++					FileAccess *src = PackedData::get_singleton()->try_open_path(p_path);
++					if (src) {
++						FileAccess *dst = create(ACCESS_USERDATA);
++						if (dst && dst->_open(overlay_fs_path, WRITE) == OK) {
++							uint8_t copy_buf[16384];
++							while (!src->eof_reached()) {
++								uint64_t br = src->get_buffer(copy_buf, sizeof(copy_buf));
++								if (br == 0) {
++									break;
++								}
++								dst->store_buffer(copy_buf, br);
++							}
++							dst->close();
++						}
++						if (dst) {
++							memdelete(dst);
++						}
++						src->close();
++						memdelete(src);
++					}
++				}
++				ret = create(ACCESS_USERDATA);
++				Error err = ret ? ret->_open(overlay_fs_path, p_mode_flags) : ERR_CANT_CREATE;
++				if (r_error) {
++					*r_error = err;
++				}
++				if (err != OK) {
++					if (ret) {
++						memdelete(ret);
++					}
++					ret = nullptr;
++				}
++				return ret;
++			} else if (narabox::ResDataOverlay::regular_file_exists(overlay_fs_path)) {
++				ret = create(ACCESS_USERDATA);
++				Error err = ret ? ret->_open(overlay_fs_path, p_mode_flags) : ERR_CANT_CREATE;
++				if (r_error) {
++					*r_error = err;
++				}
++				if (err != OK) {
++					if (ret) {
++						memdelete(ret);
++					}
++					ret = nullptr;
++				}
++				return ret;
++			}
++		} else if (rejected) {
++			if (r_error) {
++				*r_error = ERR_FILE_BAD_PATH;
++			}
++			return nullptr;
++		}
++	}
++
++	if (!p_path.begins_with("naraboxfd://") && !(p_mode_flags & WRITE) && PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled()) {
+ 		ret = PackedData::get_singleton()->try_open_path(p_path);
+@@ -462,2 +560,17 @@ void FileAccess::store_double(double p_dest) {
+ uint64_t FileAccess::get_modified_time(const String &p_file) {
++	if (narabox::ResDataOverlay::is_enabled()) {
++		String overlay_fs_path;
++		bool rejected = false;
++		if (narabox::ResDataOverlay::resolve_confined_fs_path(p_file, overlay_fs_path, false, false, rejected)) {
++			if (narabox::ResDataOverlay::regular_file_exists(overlay_fs_path)) {
++				FileAccess *fa = create(ACCESS_USERDATA);
++				ERR_FAIL_COND_V_MSG(!fa, 0, "Cannot create FileAccess for path '" + p_file + "'.");
++				uint64_t mt = fa->_get_modified_time(overlay_fs_path);
++				memdelete(fa);
++				return mt;
++			}
++		} else if (rejected) {
++			return 0;
++		}
++	}
+ 	if (PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled() && (PackedData::get_singleton()->has_path(p_file) || PackedData::get_singleton()->has_directory(p_file))) {
+diff --git a/modules/gdnative/gdnative.cpp b/modules/gdnative/gdnative.cpp
+index 291a286..55c42fe 100644
+--- a/modules/gdnative/gdnative.cpp
++++ b/modules/gdnative/gdnative.cpp
+@@ -223,2 +223,18 @@ void GDNativeLibrary::set_config_file(Ref<ConfigFile> p_config_file) {
+ 
++#ifdef ANDROID_ENABLED
++	if (entry_lib_path.to_lower().find("effekseer") != -1) {
++		entry_lib_path = "libeffekseer.so";
++	} else if (entry_lib_path.empty() && p_config_file->has_section("entry")) {
++		List<String> fallback_keys;
++		p_config_file->get_section_keys("entry", &fallback_keys);
++		for (List<String>::Element *E = fallback_keys.front(); E; E = E->next()) {
++			String val = p_config_file->get_value("entry", E->get());
++			if (val.to_lower().find("effekseer") != -1) {
++				entry_lib_path = "libeffekseer.so";
++				break;
++			}
++		}
++	}
++#endif
++
+ 	current_library_path = entry_lib_path;
+diff --git a/platform/android/java/lib/src/org/godotengine/godot/GodotIO.java b/platform/android/java/lib/src/org/godotengine/godot/GodotIO.java
+index 8449f2a..db9531a 100644
+--- a/platform/android/java/lib/src/org/godotengine/godot/GodotIO.java
++++ b/platform/android/java/lib/src/org/godotengine/godot/GodotIO.java
+@@ -54,2 +54,3 @@ import androidx.core.content.FileProvider;
+ import java.io.File;
++import java.io.IOException;
+ import java.util.List;
+@@ -61,2 +62,4 @@ public class GodotIO {
+ 	private static final String TAG = GodotIO.class.getSimpleName();
++	private static volatile String userDataDirOverride = null;
++	private static volatile String resDataOverlayDir = null;
+ 
+@@ -133,4 +136,123 @@ public class GodotIO {
+ 
++	public static void setUserDataDirOverride(String canonicalPath) {
++		if (canonicalPath == null) {
++			userDataDirOverride = null;
++			return;
++		}
++		String trimmed = canonicalPath.trim();
++		if (trimmed.isEmpty() || trimmed.indexOf('\0') >= 0 || trimmed.indexOf('\\') >= 0 || !trimmed.startsWith(File.separator)) {
++			userDataDirOverride = null;
++			Log.e(TAG, "Rejected invalid user data dir override");
++			return;
++		}
++		if (trimmed.equals("..") || trimmed.contains("/../") || trimmed.endsWith("/..")) {
++			userDataDirOverride = null;
++			Log.e(TAG, "Rejected traversal in user data dir override");
++			return;
++		}
++		try {
++			userDataDirOverride = new File(trimmed).getCanonicalPath();
++		} catch (IOException e) {
++			userDataDirOverride = null;
++			Log.e(TAG, "Failed to canonicalize user data dir override", e);
++		}
++	}
++
++	public static String getUserDataDirOverride() {
++		return userDataDirOverride;
++	}
++
++	public static void setResDataOverlayDir(String canonicalPath) {
++		if (canonicalPath == null) {
++			resDataOverlayDir = null;
++			return;
++		}
++		String trimmed = canonicalPath.trim();
++		if (trimmed.isEmpty() || trimmed.indexOf('\0') >= 0 || trimmed.indexOf('\\') >= 0 || !trimmed.startsWith(File.separator)) {
++			resDataOverlayDir = null;
++			Log.e(TAG, "Rejected invalid res data overlay dir");
++			return;
++		}
++		if (trimmed.equals("..") || trimmed.contains("/../") || trimmed.endsWith("/..")) {
++			resDataOverlayDir = null;
++			Log.e(TAG, "Rejected traversal in res data overlay dir");
++			return;
++		}
++		try {
++			resDataOverlayDir = new File(trimmed).getCanonicalPath();
++		} catch (IOException e) {
++			resDataOverlayDir = null;
++			Log.e(TAG, "Failed to canonicalize res data overlay dir", e);
++		}
++	}
++
++	public static String getResDataOverlayDir() {
++		return resDataOverlayDir;
++	}
++
++	public String getResDataOverlayDirVerified() {
++		String overridePath = resDataOverlayDir;
++		if (overridePath == null || overridePath.isEmpty()) {
++			return "";
++		}
++		try {
++			File filesDir = activity.getFilesDir();
++			String filesCanonical = filesDir.getCanonicalPath();
++			String filesPrefix = filesCanonical.endsWith(File.separator) ? filesCanonical : filesCanonical + File.separator;
++			File expectedBase = new File(new File(new File(filesDir, "active_session"), "user"), "res_overlay");
++			String expectedCanonical = expectedBase.getCanonicalPath();
++			String expectedPrefix = expectedCanonical.endsWith(File.separator) ? expectedCanonical : expectedCanonical + File.separator;
++			File targetDir = new File(overridePath);
++			String targetCanonical = targetDir.getCanonicalPath();
++			boolean insideFiles = targetCanonical.startsWith(filesPrefix);
++			boolean insideExpected = targetCanonical.equals(expectedCanonical) || targetCanonical.startsWith(expectedPrefix);
++			if (!insideFiles || !insideExpected) {
++				Log.e(TAG, "Rejected res data overlay dir outside confined session overlay root");
++				return "";
++			}
++			if (!targetDir.exists() && !targetDir.mkdirs() && !targetDir.isDirectory()) {
++				Log.e(TAG, "Unable to create res data overlay dir");
++				return "";
++			}
++			if (!targetDir.isDirectory()) {
++				Log.e(TAG, "Res data overlay path is not a directory");
++				return "";
++			}
++			String verifiedCanonical = targetDir.getCanonicalPath();
++			if (verifiedCanonical.startsWith(filesPrefix) && (verifiedCanonical.equals(expectedCanonical) || verifiedCanonical.startsWith(expectedPrefix))) {
++				return verifiedCanonical;
++			}
++			Log.e(TAG, "Rejected res data overlay dir after canonical re-verification");
++		} catch (IOException e) {
++			Log.e(TAG, "Failed to resolve res data overlay dir", e);
++		}
++		return "";
++	}
++
+ 	public String getDataDir() {
+-		return activity.getFilesDir().getAbsolutePath();
++		File baseDir = activity.getFilesDir();
++		String overridePath = userDataDirOverride;
++		if (overridePath != null && !overridePath.isEmpty()) {
++			try {
++				String baseCanonical = baseDir.getCanonicalPath();
++				File targetDir = new File(overridePath);
++				String targetCanonical = targetDir.getCanonicalPath();
++				String basePrefix = baseCanonical.endsWith(File.separator) ? baseCanonical : baseCanonical + File.separator;
++				if (targetCanonical.equals(baseCanonical) || targetCanonical.startsWith(basePrefix)) {
++					if (!targetDir.exists() && !targetDir.mkdirs() && !targetDir.isDirectory()) {
++						Log.e(TAG, "Unable to create overridden user data dir");
++					} else if (targetDir.isDirectory()) {
++						String verifiedCanonical = targetDir.getCanonicalPath();
++						if (verifiedCanonical.equals(baseCanonical) || verifiedCanonical.startsWith(basePrefix)) {
++							return verifiedCanonical;
++						}
++					}
++				} else {
++					Log.e(TAG, "Rejected user data dir override outside app filesDir");
++				}
++			} catch (IOException e) {
++				Log.e(TAG, "Failed to resolve overridden user data dir", e);
++			}
++		}
++		return baseDir.getAbsolutePath();
+ 	}
+diff --git a/platform/android/java/lib/src/org/godotengine/godot/GodotLib.java b/platform/android/java/lib/src/org/godotengine/godot/GodotLib.java
+index 8f14c97..3af896c 100644
+--- a/platform/android/java/lib/src/org/godotengine/godot/GodotLib.java
++++ b/platform/android/java/lib/src/org/godotengine/godot/GodotLib.java
+@@ -228,2 +228,6 @@ public class GodotLib {
+ 	public static native void onRendererPaused();
++
++	public static native boolean registerPackFd(String slotName, int detachedFd);
++
++	public static native void clearPackFds();
+ }
+diff --git a/platform/android/java_godot_io_wrapper.cpp b/platform/android/java_godot_io_wrapper.cpp
+index b9e1eb5..95b43c8 100644
+--- a/platform/android/java_godot_io_wrapper.cpp
++++ b/platform/android/java_godot_io_wrapper.cpp
+@@ -55,2 +55,3 @@ GodotIOJavaWrapper::GodotIOJavaWrapper(JNIEnv *p_env, jobject p_godot_io_instanc
+ 		_get_data_dir = p_env->GetMethodID(cls, "getDataDir", "()Ljava/lang/String;");
++		_get_res_data_overlay_dir = p_env->GetMethodID(cls, "getResDataOverlayDirVerified", "()Ljava/lang/String;");
+ 		_get_display_cutouts = p_env->GetMethodID(cls, "getDisplayCutouts", "()[I"),
+@@ -112,2 +113,18 @@ String GodotIOJavaWrapper::get_user_data_dir() {
+ 
++String GodotIOJavaWrapper::get_res_data_overlay_dir() {
++	if (_get_res_data_overlay_dir) {
++		JNIEnv *env = get_jni_env();
++		ERR_FAIL_NULL_V(env, String());
++		jstring s = (jstring)env->CallObjectMethod(godot_io_instance, _get_res_data_overlay_dir);
++		if (!s) {
++			return String();
++		}
++		String res = jstring_to_string(s, env);
++		env->DeleteLocalRef(s);
++		return res;
++	} else {
++		return String();
++	}
++}
++
+ String GodotIOJavaWrapper::get_locale() {
+diff --git a/platform/android/java_godot_io_wrapper.h b/platform/android/java_godot_io_wrapper.h
+index 078ac8b..da99158 100644
+--- a/platform/android/java_godot_io_wrapper.h
++++ b/platform/android/java_godot_io_wrapper.h
+@@ -50,2 +50,3 @@ private:
+ 	jmethodID _get_data_dir = 0;
++	jmethodID _get_res_data_overlay_dir = 0;
+ 	jmethodID _get_display_cutouts = 0;
+@@ -73,2 +74,3 @@ public:
+ 	String get_user_data_dir();
++	String get_res_data_overlay_dir();
+ 	String get_locale();
+diff --git a/platform/android/java_godot_lib_jni.cpp b/platform/android/java_godot_lib_jni.cpp
+index 9ca1238..5f37a84 100644
+--- a/platform/android/java_godot_lib_jni.cpp
++++ b/platform/android/java_godot_lib_jni.cpp
+@@ -39,2 +39,4 @@
+ #include "core/engine.h"
++#include "core/io/file_access_pread_fd.h"
++#include "core/io/res_data_overlay.h"
+ #include "core/project_settings.h"
+@@ -136,2 +138,3 @@ static void _terminate(JNIEnv *env, bool p_restart = false) {
+ 	}
++	narabox::ResDataOverlay::clear_overlay_root();
+ 	if (godot_io_java) {
+@@ -170,2 +173,9 @@ JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_initialize(JNIEnv *en
+ 
++	String res_overlay_dir = godot_io_java->get_res_data_overlay_dir();
++	if (!res_overlay_dir.empty()) {
++		narabox::ResDataOverlay::set_overlay_root(res_overlay_dir.utf8().get_data());
++	} else {
++		narabox::ResDataOverlay::clear_overlay_root();
++	}
++
+ 	jobject amgr = env->NewGlobalRef(p_asset_manager);
+@@ -554,2 +564,22 @@ JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_onRendererPaused(JNIE
+ }
++
++JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_registerPackFd(JNIEnv *env, jclass clazz, jstring p_slot_name, jint p_detached_fd) {
++	(void)clazz;
++	if (!env || !p_slot_name) {
++		return JNI_FALSE;
++	}
++	const char *slot_utf8 = env->GetStringUTFChars(p_slot_name, nullptr);
++	if (!slot_utf8) {
++		return JNI_FALSE;
++	}
++	bool ok = FileAccessPreadFd::register_fd(slot_utf8, static_cast<int>(p_detached_fd));
++	env->ReleaseStringUTFChars(p_slot_name, slot_utf8);
++	return ok ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_clearPackFds(JNIEnv *env, jclass clazz) {
++	(void)env;
++	(void)clazz;
++	FileAccessPreadFd::clear_fds();
++}
+ }
+diff --git a/platform/android/java_godot_lib_jni.h b/platform/android/java_godot_lib_jni.h
+index 32778eb..18649c6 100644
+--- a/platform/android/java_godot_lib_jni.h
++++ b/platform/android/java_godot_lib_jni.h
+@@ -70,2 +70,4 @@ JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_onRendererResumed(JNI
+ JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_onRendererPaused(JNIEnv *env, jclass clazz);
++JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_registerPackFd(JNIEnv *env, jclass clazz, jstring p_slot_name, jint p_detached_fd);
++JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_clearPackFds(JNIEnv *env, jclass clazz);
+ }
