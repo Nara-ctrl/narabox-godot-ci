@@ -1,0 +1,809 @@
+diff --git a/core/io/file_access.cpp b/core/io/file_access.cpp
+index 7d422bf..11b7699 100644
+--- a/core/io/file_access.cpp
++++ b/core/io/file_access.cpp
+@@ -37,4 +37,5 @@
+ #include "core/io/file_access_encrypted.h"
+ #include "core/io/file_access_pack.h"
++#include "core/io/file_access_pread_fd.h"
+ #include "core/io/marshalls.h"
+ #include "core/os/os.h"
+@@ -58,5 +59,5 @@ Ref<FileAccess> FileAccess::create(AccessType p_access) {
+ 
+ bool FileAccess::exists(const String &p_name) {
+-	if (PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled() && PackedData::get_singleton()->has_path(p_name)) {
++	if (!p_name.begins_with("naraboxfd://") && PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled() && PackedData::get_singleton()->has_path(p_name)) {
+ 		return true;
+ 	}
+@@ -73,5 +74,7 @@ void FileAccess::_set_access_type(AccessType p_access) {
+ Ref<FileAccess> FileAccess::create_for_path(const String &p_path) {
+ 	Ref<FileAccess> ret;
+-	if (p_path.begins_with("res://") || p_path.begins_with("uid://")) {
++	if (p_path.begins_with("naraboxfd://")) {
++		ret = memnew(FileAccessPreadFd);
++	} else if (p_path.begins_with("res://") || p_path.begins_with("uid://")) {
+ 		ret = create(ACCESS_RESOURCES);
+ 	} else if (p_path.begins_with("user://")) {
+@@ -167,5 +170,5 @@ Ref<FileAccess> FileAccess::open(const String &p_path, int p_mode_flags, Error *
+ 
+ 	Ref<FileAccess> ret;
+-	if (!(p_mode_flags & WRITE) && PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled()) {
++	if (!p_path.begins_with("naraboxfd://") && !(p_mode_flags & WRITE) && PackedData::get_singleton() && !PackedData::get_singleton()->is_disabled()) {
+ 		ret = PackedData::get_singleton()->try_open_path(p_path);
+ 		if (ret.is_valid()) {
+diff --git a/core/io/file_access_pack.cpp b/core/io/file_access_pack.cpp
+index 3fba2c7..d0208ea 100644
+--- a/core/io/file_access_pack.cpp
++++ b/core/io/file_access_pack.cpp
+@@ -253,4 +253,49 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files,
+ 	}
+ 
++	if (!pck_header_found && p_offset == 0) {
++		uint64_t file_len = f->get_length();
++		if (file_len >= 0x40) {
++			f->seek(0);
++			if (f->get_16() == 0x5A4D) {
++				f->seek(0x3c);
++				uint32_t pe_pos = f->get_32();
++				if (uint64_t(pe_pos) + 24 <= file_len) {
++					f->seek(pe_pos);
++					if (f->get_32() == 0x00004550) {
++						f->seek(uint64_t(pe_pos) + 6);
++						uint16_t num_sections = f->get_16();
++						f->seek(uint64_t(pe_pos) + 20);
++						uint16_t opt_header_size = f->get_16();
++						uint64_t section_table_pos = uint64_t(pe_pos) + 24 + uint64_t(opt_header_size);
++						if (num_sections <= 96 && section_table_pos <= file_len && uint64_t(num_sections) * 40 <= file_len - section_table_pos) {
++							for (uint16_t i = 0; i < num_sections && !pck_header_found; i++) {
++								uint64_t section_header_pos = section_table_pos + uint64_t(i) * 40;
++								f->seek(section_header_pos);
++								uint8_t section_name[9];
++								if (f->get_buffer(section_name, 8) != 8) {
++									break;
++								}
++								section_name[8] = '\0';
++								if (section_name[0] == 'p' && section_name[1] == 'c' && section_name[2] == 'k' && section_name[3] == '\0') {
++									f->seek(section_header_pos + 20);
++									uint64_t pck_off = f->get_32();
++									if (pck_off > 0 && pck_off + 4 <= file_len) {
++										for (uint64_t align = 0; align < 8 && pck_off + align + 4 <= file_len; align++) {
++											f->seek(pck_off + align);
++											if (f->get_32() == PACK_HEADER_MAGIC) {
++												pck_header_found = true;
++												break;
++											}
++										}
++									}
++								}
++							}
++						}
++					}
++				}
++			}
++		}
++	}
++
+ 	if (!pck_header_found) {
+ 		return false;
+diff --git a/core/io/file_access_pread_fd.cpp b/core/io/file_access_pread_fd.cpp
+new file mode 100644
+index 0000000..cf6dd01
+--- /dev/null
++++ b/core/io/file_access_pread_fd.cpp
+@@ -0,0 +1,203 @@
++#include "file_access_pread_fd.h"
++
++#include <limits>
++
++bool FileAccessPreadFd::_extract_slot_name(const String &p_path, std::string &r_slot_name) {
++	r_slot_name.clear();
++	if (!p_path.begins_with(SCHEME_PREFIX)) {
++		return false;
++	}
++	int prefix_len = 12;
++	int total_len = p_path.length();
++	int slot_len = total_len - prefix_len;
++	if (slot_len <= 0 || static_cast<size_t>(slot_len) > narabox::PreadFdRegistry::MAX_SLOT_NAME_LEN) {
++		return false;
++	}
++	r_slot_name.reserve(static_cast<size_t>(slot_len));
++	for (int i = prefix_len; i < total_len; i++) {
++		char32_t c = p_path[i];
++		if (c == 0 || c > 0x7f) {
++			r_slot_name.clear();
++			return false;
++		}
++		r_slot_name.push_back(static_cast<char>(c));
++	}
++	if (!narabox::PreadFdRegistry::is_valid_slot_name(r_slot_name.c_str())) {
++		r_slot_name.clear();
++		return false;
++	}
++	return true;
++}
++
++bool FileAccessPreadFd::is_valid_slot_name(const String &p_slot_name) {
++	int len = p_slot_name.length();
++	if (len <= 0 || static_cast<size_t>(len) > narabox::PreadFdRegistry::MAX_SLOT_NAME_LEN) {
++		return false;
++	}
++	std::string ascii;
++	ascii.reserve(static_cast<size_t>(len));
++	for (int i = 0; i < len; i++) {
++		char32_t c = p_slot_name[i];
++		if (c == 0 || c > 0x7f) {
++			return false;
++		}
++		ascii.push_back(static_cast<char>(c));
++	}
++	return narabox::PreadFdRegistry::is_valid_slot_name(ascii.c_str());
++}
++
++bool FileAccessPreadFd::register_fd(const char *p_slot_name, int p_fd) {
++	return narabox::PreadFdRegistry::register_fd(p_slot_name, p_fd);
++}
++
++void FileAccessPreadFd::clear_fds() {
++	narabox::PreadFdRegistry::clear_fds();
++}
++
++Error FileAccessPreadFd::open_internal(const String &p_path, int p_mode_flags) {
++	close();
++
++	if (p_mode_flags != READ) {
++		last_error = ERR_UNAVAILABLE;
++		return ERR_UNAVAILABLE;
++	}
++
++	std::string slot_name;
++	if (!_extract_slot_name(p_path, slot_name)) {
++		last_error = ERR_FILE_BAD_PATH;
++		return ERR_FILE_BAD_PATH;
++	}
++
++	std::shared_ptr<narabox::PreadFdRegistry::FdEntry> found = narabox::PreadFdRegistry::lookup(slot_name.c_str());
++	if (!found) {
++		last_error = ERR_FILE_NOT_FOUND;
++		return ERR_FILE_NOT_FOUND;
++	}
++
++	entry = std::move(found);
++	path_src = p_path;
++	pos = 0;
++	eof = false;
++	last_error = OK;
++	return OK;
++}
++
++bool FileAccessPreadFd::is_open() const {
++	return entry != nullptr;
++}
++
++String FileAccessPreadFd::get_path() const {
++	return path_src;
++}
++
++String FileAccessPreadFd::get_path_absolute() const {
++	return path_src;
++}
++
++void FileAccessPreadFd::seek(uint64_t p_position) {
++	ERR_FAIL_COND_MSG(!entry, "File must be opened before use.");
++	pos = p_position;
++	eof = (pos > entry->length);
++	last_error = eof ? ERR_FILE_EOF : OK;
++}
++
++void FileAccessPreadFd::seek_end(int64_t p_position) {
++	ERR_FAIL_COND_MSG(!entry, "File must be opened before use.");
++	uint64_t target = 0;
++	if (p_position < 0) {
++		uint64_t abs_offset = static_cast<uint64_t>(-(p_position + 1)) + 1;
++		if (abs_offset > entry->length) {
++			target = 0;
++		} else {
++			target = entry->length - abs_offset;
++		}
++	} else {
++		uint64_t add_offset = static_cast<uint64_t>(p_position);
++		if (add_offset > std::numeric_limits<uint64_t>::max() - entry->length) {
++			target = std::numeric_limits<uint64_t>::max();
++		} else {
++			target = entry->length + add_offset;
++		}
++	}
++	seek(target);
++}
++
++uint64_t FileAccessPreadFd::get_position() const {
++	ERR_FAIL_COND_V_MSG(!entry, 0, "File must be opened before use.");
++	return pos;
++}
++
++uint64_t FileAccessPreadFd::get_length() const {
++	ERR_FAIL_COND_V_MSG(!entry, 0, "File must be opened before use.");
++	return entry->length;
++}
++
++bool FileAccessPreadFd::eof_reached() const {
++	return eof;
++}
++
++uint8_t FileAccessPreadFd::get_8() const {
++	uint8_t byte = 0;
++	get_buffer(&byte, 1);
++	return byte;
++}
++
++uint64_t FileAccessPreadFd::get_buffer(uint8_t *p_dst, uint64_t p_length) const {
++	ERR_FAIL_COND_V_MSG(!entry, 0, "File must be opened before use.");
++	ERR_FAIL_COND_V(!p_dst && p_length > 0, 0);
++
++	if (p_length == 0) {
++		return 0;
++	}
++
++	narabox::PreadFdRegistry::ReadStatus status = narabox::PreadFdRegistry::ReadStatus::OK;
++	uint64_t bytes_read = narabox::PreadFdRegistry::read_at(entry, pos, p_dst, p_length, status);
++	pos += bytes_read;
++
++	if (status == narabox::PreadFdRegistry::ReadStatus::EOF_REACHED) {
++		eof = true;
++		last_error = ERR_FILE_EOF;
++	} else if (status == narabox::PreadFdRegistry::ReadStatus::IO_ERROR) {
++		last_error = ERR_FILE_CANT_READ;
++	} else {
++		eof = false;
++		last_error = OK;
++	}
++
++	return bytes_read;
++}
++
++Error FileAccessPreadFd::get_error() const {
++	return last_error;
++}
++
++void FileAccessPreadFd::flush() {
++	ERR_FAIL();
++}
++
++bool FileAccessPreadFd::store_buffer(const uint8_t *p_src, uint64_t p_length) {
++	(void)p_src;
++	(void)p_length;
++	last_error = ERR_UNAVAILABLE;
++	ERR_FAIL_V(false);
++}
++
++bool FileAccessPreadFd::file_exists(const String &p_name) {
++	std::string slot_name;
++	if (!_extract_slot_name(p_name, slot_name)) {
++		return false;
++	}
++	return narabox::PreadFdRegistry::lookup(slot_name.c_str()) != nullptr;
++}
++
++void FileAccessPreadFd::close() {
++	entry.reset();
++	path_src = String();
++	pos = 0;
++	eof = false;
++	last_error = OK;
++}
++
++FileAccessPreadFd::~FileAccessPreadFd() {
++	close();
++}
+diff --git a/core/io/file_access_pread_fd.h b/core/io/file_access_pread_fd.h
+new file mode 100644
+index 0000000..6b66437
+--- /dev/null
++++ b/core/io/file_access_pread_fd.h
+@@ -0,0 +1,66 @@
++#ifndef FILE_ACCESS_PREAD_FD_H
++#define FILE_ACCESS_PREAD_FD_H
++
++#include "core/io/file_access.h"
++#include "core/io/pread_fd_registry.h"
++
++#include <memory>
++#include <string>
++
++class FileAccessPreadFd : public FileAccess {
++	std::shared_ptr<narabox::PreadFdRegistry::FdEntry> entry;
++	mutable uint64_t pos = 0;
++	mutable bool eof = false;
++	mutable Error last_error = OK;
++	String path_src;
++
++	static bool _extract_slot_name(const String &p_path, std::string &r_slot_name);
++
++protected:
++	virtual Error open_internal(const String &p_path, int p_mode_flags) override;
++	virtual uint64_t _get_modified_time(const String &p_file) override { return 0; }
++
++public:
++	static constexpr const char *SCHEME_PREFIX = "naraboxfd://";
++
++	static bool is_valid_slot_name(const String &p_slot_name);
++	static bool register_fd(const char *p_slot_name, int p_fd);
++	static void clear_fds();
++
++	virtual BitField<FileAccess::UnixPermissionFlags> _get_unix_permissions(const String &p_file) override { return 0; }
++	virtual Error _set_unix_permissions(const String &p_file, BitField<FileAccess::UnixPermissionFlags> p_permissions) override { return ERR_UNAVAILABLE; }
++	virtual bool _get_hidden_attribute(const String &p_file) override { return false; }
++	virtual Error _set_hidden_attribute(const String &p_file, bool p_hidden) override { return ERR_UNAVAILABLE; }
++	virtual bool _get_read_only_attribute(const String &p_file) override { return true; }
++	virtual Error _set_read_only_attribute(const String &p_file, bool p_ro) override { return ERR_UNAVAILABLE; }
++
++	virtual bool is_open() const override;
++
++	virtual String get_path() const override;
++	virtual String get_path_absolute() const override;
++
++	virtual void seek(uint64_t p_position) override;
++	virtual void seek_end(int64_t p_position = 0) override;
++	virtual uint64_t get_position() const override;
++	virtual uint64_t get_length() const override;
++
++	virtual bool eof_reached() const override;
++
++	virtual uint8_t get_8() const override;
++	virtual uint64_t get_buffer(uint8_t *p_dst, uint64_t p_length) const override;
++
++	virtual Error get_error() const override;
++
++	virtual Error resize(int64_t p_length) override { return ERR_UNAVAILABLE; }
++	virtual void flush() override;
++	virtual bool store_buffer(const uint8_t *p_src, uint64_t p_length) override;
++
++	virtual bool file_exists(const String &p_name) override;
++
++	virtual void close() override;
++
++	FileAccessPreadFd() = default;
++	virtual ~FileAccessPreadFd() override;
++};
++
++#endif
+diff --git a/core/io/pread_fd_registry.h b/core/io/pread_fd_registry.h
+new file mode 100644
+index 0000000..c6afcb7
+--- /dev/null
++++ b/core/io/pread_fd_registry.h
+@@ -0,0 +1,307 @@
++#ifndef PREAD_FD_REGISTRY_H
++#define PREAD_FD_REGISTRY_H
++
++#include <array>
++#include <cerrno>
++#include <climits>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <memory>
++#include <mutex>
++#include <string>
++
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <unistd.h>
++#endif
++
++namespace narabox {
++
++class PreadFdRegistry {
++public:
++	static constexpr size_t MAX_SLOTS = 8;
++	static constexpr size_t MAX_SLOT_NAME_LEN = 64;
++	static constexpr size_t MAX_PREAD_CHUNK = 0x7ffff000U;
++
++	struct FdEntry {
++		int fd = -1;
++		uint64_t length = 0;
++
++		FdEntry(int p_fd, uint64_t p_length) :
++				fd(p_fd),
++				length(p_length) {}
++
++		~FdEntry() {
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++			if (fd >= 0) {
++				::close(fd);
++				fd = -1;
++			}
++#endif
++		}
++
++		FdEntry(const FdEntry &) = delete;
++		FdEntry &operator=(const FdEntry &) = delete;
++	};
++
++	enum class ReadStatus {
++		OK,
++		EOF_REACHED,
++		IO_ERROR
++	};
++
++	static bool is_valid_slot_name(const char *p_name) {
++		if (!p_name) {
++			return false;
++		}
++		size_t len = 0;
++		char prev = '\0';
++		while (p_name[len] != '\0') {
++			if (len >= MAX_SLOT_NAME_LEN) {
++				return false;
++			}
++			unsigned char uc = static_cast<unsigned char>(p_name[len]);
++			if (len == 0 && uc == '.') {
++				return false;
++			}
++			bool allowed = (uc >= 'a' && uc <= 'z') ||
++					(uc >= 'A' && uc <= 'Z') ||
++					(uc >= '0' && uc <= '9') ||
++					uc == '.' || uc == '_' || uc == '-';
++			if (!allowed) {
++				return false;
++			}
++			if (uc == '.' && prev == '.') {
++				return false;
++			}
++			prev = static_cast<char>(uc);
++			len++;
++		}
++		return len > 0;
++	}
++
++	static bool register_fd(const char *p_slot_name, int p_fd) {
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++		if (!is_valid_slot_name(p_slot_name) || p_fd < 0) {
++			return false;
++		}
++
++		int fl = ::fcntl(p_fd, F_GETFL);
++		if (fl < 0) {
++			return false;
++		}
++		int accmode = fl & O_ACCMODE;
++		if (accmode != O_RDONLY && accmode != O_RDWR) {
++			return false;
++		}
++
++#if defined(__ANDROID__) || defined(__linux__)
++		static_assert(sizeof(off64_t) >= 8, "64-bit off64_t is required");
++		struct stat64 st = {};
++		if (::fstat64(p_fd, &st) != 0) {
++			return false;
++		}
++		if (!S_ISREG(st.st_mode) || st.st_size < 0) {
++			return false;
++		}
++		off64_t cur_pos = ::lseek64(p_fd, 0, SEEK_CUR);
++		if (cur_pos == static_cast<off64_t>(-1)) {
++			return false;
++		}
++		off64_t end_pos = ::lseek64(p_fd, 0, SEEK_END);
++		if (end_pos < 0) {
++			(void)::lseek64(p_fd, cur_pos, SEEK_SET);
++			return false;
++		}
++		(void)::lseek64(p_fd, cur_pos, SEEK_SET);
++		uint64_t file_size = static_cast<uint64_t>(end_pos);
++		if (file_size == 0 && st.st_size > 0) {
++			file_size = static_cast<uint64_t>(st.st_size);
++		}
++#else
++		static_assert(sizeof(off_t) >= 8, "64-bit off_t is required");
++		struct stat st = {};
++		if (::fstat(p_fd, &st) != 0) {
++			return false;
++		}
++		if (!S_ISREG(st.st_mode) || st.st_size < 0) {
++			return false;
++		}
++		off_t cur_pos = ::lseek(p_fd, 0, SEEK_CUR);
++		if (cur_pos == static_cast<off_t>(-1)) {
++			return false;
++		}
++		off_t end_pos = ::lseek(p_fd, 0, SEEK_END);
++		if (end_pos < 0) {
++			(void)::lseek(p_fd, cur_pos, SEEK_SET);
++			return false;
++		}
++		(void)::lseek(p_fd, cur_pos, SEEK_SET);
++		uint64_t file_size = static_cast<uint64_t>(end_pos);
++		if (file_size == 0 && st.st_size > 0) {
++			file_size = static_cast<uint64_t>(st.st_size);
++		}
++#endif
++
++		int owned_fd = ::fcntl(p_fd, F_DUPFD_CLOEXEC, 0);
++		if (owned_fd < 0) {
++			return false;
++		}
++
++		std::shared_ptr<FdEntry> new_entry = std::make_shared<FdEntry>(owned_fd, file_size);
++		std::string slot_key(p_slot_name);
++		std::shared_ptr<FdEntry> replaced;
++
++		State &state = get_state();
++		{
++			std::lock_guard<std::mutex> lock(state.mutex);
++			int target_index = -1;
++			int empty_index = -1;
++			for (size_t i = 0; i < MAX_SLOTS; i++) {
++				if (state.slots[i].entry && state.slots[i].name == slot_key) {
++					target_index = static_cast<int>(i);
++					break;
++				}
++				if (!state.slots[i].entry && empty_index < 0) {
++					empty_index = static_cast<int>(i);
++				}
++			}
++			if (target_index < 0) {
++				if (empty_index < 0) {
++					return false;
++				}
++				target_index = empty_index;
++			}
++			replaced = std::move(state.slots[target_index].entry);
++			state.slots[target_index].name = std::move(slot_key);
++			state.slots[target_index].entry = std::move(new_entry);
++		}
++		replaced.reset();
++		return true;
++#else
++		(void)p_slot_name;
++		(void)p_fd;
++		return false;
++#endif
++	}
++
++	static void clear_fds() {
++		std::array<std::shared_ptr<FdEntry>, MAX_SLOTS> to_release;
++		State &state = get_state();
++		{
++			std::lock_guard<std::mutex> lock(state.mutex);
++			for (size_t i = 0; i < MAX_SLOTS; i++) {
++				to_release[i] = std::move(state.slots[i].entry);
++				state.slots[i].name.clear();
++			}
++		}
++	}
++
++	static std::shared_ptr<FdEntry> lookup(const char *p_slot_name) {
++		if (!is_valid_slot_name(p_slot_name)) {
++			return nullptr;
++		}
++		std::string slot_key(p_slot_name);
++		State &state = get_state();
++		std::lock_guard<std::mutex> lock(state.mutex);
++		for (size_t i = 0; i < MAX_SLOTS; i++) {
++			if (state.slots[i].entry && state.slots[i].name == slot_key) {
++				return state.slots[i].entry;
++			}
++		}
++		return nullptr;
++	}
++
++	static uint64_t read_at(const std::shared_ptr<FdEntry> &p_entry, uint64_t p_offset, uint8_t *p_dst, uint64_t p_length, ReadStatus &r_status) {
++		r_status = ReadStatus::OK;
++		if (!p_entry || p_entry->fd < 0) {
++			r_status = ReadStatus::IO_ERROR;
++			return 0;
++		}
++		if (p_length == 0) {
++			return 0;
++		}
++		if (!p_dst) {
++			r_status = ReadStatus::IO_ERROR;
++			return 0;
++		}
++		if (p_offset >= p_entry->length) {
++			r_status = ReadStatus::EOF_REACHED;
++			return 0;
++		}
++#if defined(UNIX_ENABLED) || defined(__ANDROID__) || defined(__linux__)
++		uint64_t available = p_entry->length - p_offset;
++		uint64_t to_read = p_length;
++		bool hit_eof = false;
++		if (to_read > available) {
++			to_read = available;
++			hit_eof = true;
++		}
++
++		uint64_t total_read = 0;
++		while (total_read < to_read) {
++			uint64_t remaining = to_read - total_read;
++			size_t chunk = remaining > MAX_PREAD_CHUNK ? MAX_PREAD_CHUNK : static_cast<size_t>(remaining);
++#if defined(__ANDROID__) || defined(__linux__)
++			if (p_offset + total_read > static_cast<uint64_t>(std::numeric_limits<off64_t>::max())) {
++				r_status = ReadStatus::IO_ERROR;
++				return total_read;
++			}
++			ssize_t n = ::pread64(p_entry->fd, p_dst + total_read, chunk, static_cast<off64_t>(p_offset + total_read));
++#else
++			if (p_offset + total_read > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
++				r_status = ReadStatus::IO_ERROR;
++				return total_read;
++			}
++			ssize_t n = ::pread(p_entry->fd, p_dst + total_read, chunk, static_cast<off_t>(p_offset + total_read));
++#endif
++			if (n > 0) {
++				total_read += static_cast<uint64_t>(n);
++			} else if (n == 0) {
++				hit_eof = true;
++				break;
++			} else {
++				if (errno == EINTR) {
++					continue;
++				}
++				r_status = ReadStatus::IO_ERROR;
++				return total_read;
++			}
++		}
++
++		if (hit_eof) {
++			r_status = ReadStatus::EOF_REACHED;
++		}
++		return total_read;
++#else
++		(void)p_offset;
++		(void)p_dst;
++		r_status = ReadStatus::IO_ERROR;
++		return 0;
++#endif
++	}
++
++private:
++	struct Slot {
++		std::string name;
++		std::shared_ptr<FdEntry> entry;
++	};
++
++	struct State {
++		std::mutex mutex;
++		std::array<Slot, MAX_SLOTS> slots;
++	};
++
++	static State &get_state() {
++		static State state;
++		return state;
++	}
++};
++
++}
++
++#endif
+diff --git a/platform/android/java/lib/src/org/godotengine/godot/GodotIO.java b/platform/android/java/lib/src/org/godotengine/godot/GodotIO.java
+index e3df987..ab0ad7d 100644
+--- a/platform/android/java/lib/src/org/godotengine/godot/GodotIO.java
++++ b/platform/android/java/lib/src/org/godotengine/godot/GodotIO.java
+@@ -52,4 +52,5 @@ import androidx.core.content.FileProvider;
+ 
+ import java.io.File;
++import java.io.IOException;
+ import java.util.List;
+ import java.util.Locale;
+@@ -59,4 +60,5 @@ import java.util.Locale;
+ public class GodotIO {
+ 	private static final String TAG = GodotIO.class.getSimpleName();
++	private static volatile String userDataDirOverride = null;
+ 
+ 	private final Activity activity;
+@@ -143,6 +145,53 @@ public class GodotIO {
+ 	}
+ 
++	public static void setUserDataDirOverride(String canonicalPath) {
++		if (canonicalPath == null) {
++			userDataDirOverride = null;
++			return;
++		}
++		String trimmed = canonicalPath.trim();
++		if (trimmed.isEmpty() || trimmed.indexOf('\0') >= 0 || !trimmed.startsWith(File.separator)) {
++			userDataDirOverride = null;
++			Log.e(TAG, "Rejected invalid user data dir override");
++			return;
++		}
++		try {
++			userDataDirOverride = new File(trimmed).getCanonicalPath();
++		} catch (IOException e) {
++			userDataDirOverride = null;
++			Log.e(TAG, "Failed to canonicalize user data dir override", e);
++		}
++	}
++
++	public static String getUserDataDirOverride() {
++		return userDataDirOverride;
++	}
++
+ 	public String getDataDir() {
+-		return activity.getFilesDir().getAbsolutePath();
++		File baseDir = activity.getFilesDir();
++		String overridePath = userDataDirOverride;
++		if (overridePath != null && !overridePath.isEmpty()) {
++			try {
++				String baseCanonical = baseDir.getCanonicalPath();
++				File targetDir = new File(overridePath);
++				String targetCanonical = targetDir.getCanonicalPath();
++				String basePrefix = baseCanonical.endsWith(File.separator) ? baseCanonical : baseCanonical + File.separator;
++				if (targetCanonical.equals(baseCanonical) || targetCanonical.startsWith(basePrefix)) {
++					if (!targetDir.exists() && !targetDir.mkdirs() && !targetDir.isDirectory()) {
++						Log.e(TAG, "Unable to create overridden user data dir");
++					} else if (targetDir.isDirectory()) {
++						String verifiedCanonical = targetDir.getCanonicalPath();
++						if (verifiedCanonical.equals(baseCanonical) || verifiedCanonical.startsWith(basePrefix)) {
++							return verifiedCanonical;
++						}
++					}
++				} else {
++					Log.e(TAG, "Rejected user data dir override outside app filesDir");
++				}
++			} catch (IOException e) {
++				Log.e(TAG, "Failed to resolve overridden user data dir", e);
++			}
++		}
++		return baseDir.getAbsolutePath();
+ 	}
+ 
+diff --git a/platform/android/java/lib/src/org/godotengine/godot/GodotLib.java b/platform/android/java/lib/src/org/godotengine/godot/GodotLib.java
+index d70915a..07c6b3e 100644
+--- a/platform/android/java/lib/src/org/godotengine/godot/GodotLib.java
++++ b/platform/android/java/lib/src/org/godotengine/godot/GodotLib.java
+@@ -305,3 +305,7 @@ public class GodotLib {
+ 
+ 	static native boolean isProjectManagerHint();
++
++	public static native boolean registerPackFd(String slotName, int detachedFd);
++
++	public static native void clearPackFds();
+ }
+diff --git a/platform/android/java_godot_lib_jni.cpp b/platform/android/java_godot_lib_jni.cpp
+index 0bb78bb..f9a6241 100644
+--- a/platform/android/java_godot_lib_jni.cpp
++++ b/platform/android/java_godot_lib_jni.cpp
+@@ -49,4 +49,5 @@
+ #include "core/config/project_settings.h"
+ #include "core/input/input.h"
++#include "core/io/file_access_pread_fd.h"
+ #include "main/main.h"
+ #include "servers/rendering_server.h"
+@@ -626,3 +627,23 @@ JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_isProjectManagerH
+ 	return false;
+ }
++
++JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_registerPackFd(JNIEnv *env, jclass clazz, jstring p_slot_name, jint p_detached_fd) {
++	(void)clazz;
++	if (!env || !p_slot_name) {
++		return JNI_FALSE;
++	}
++	const char *slot_utf8 = env->GetStringUTFChars(p_slot_name, nullptr);
++	if (!slot_utf8) {
++		return JNI_FALSE;
++	}
++	bool ok = FileAccessPreadFd::register_fd(slot_utf8, static_cast<int>(p_detached_fd));
++	env->ReleaseStringUTFChars(p_slot_name, slot_utf8);
++	return ok ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_clearPackFds(JNIEnv *env, jclass clazz) {
++	(void)env;
++	(void)clazz;
++	FileAccessPreadFd::clear_fds();
++}
+ }
+diff --git a/platform/android/java_godot_lib_jni.h b/platform/android/java_godot_lib_jni.h
+index 22fd9ae..cb82006 100644
+--- a/platform/android/java_godot_lib_jni.h
++++ b/platform/android/java_godot_lib_jni.h
+@@ -77,4 +77,6 @@ JNIEXPORT jstring JNICALL Java_org_godotengine_godot_GodotLib_getProjectResource
+ JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_isEditorHint(JNIEnv *env, jclass clazz);
+ JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_isProjectManagerHint(JNIEnv *env, jclass clazz);
++JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_registerPackFd(JNIEnv *env, jclass clazz, jstring p_slot_name, jint p_detached_fd);
++JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_clearPackFds(JNIEnv *env, jclass clazz);
+ }
+ 

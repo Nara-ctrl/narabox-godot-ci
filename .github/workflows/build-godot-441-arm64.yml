@@ -2,15 +2,21 @@ name: Build Godot 4.4.1 ARM64 Android Runtime and LimboAI
 
 on:
   workflow_dispatch:
+    inputs:
+      build_limboai:
+        description: Build LimboAI v1.5.3 Android ARM64 GDExtension
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   build-godot-aar:
-    name: Build Godot 4.4.1 ARM64 AAR (Stock and Patched)
+    name: Build Godot 4.4.1 ARM64 AAR (NaraBox Phase 1B)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     env:
       GODOT_COMMIT_SHA: 49a5bc7b616bd04689a2c89e89bda41f50241464
       ANDROID_NDK_VERSION: 23.2.8568313
@@ -93,7 +99,26 @@ jobs:
           git -C godot checkout --detach FETCH_HEAD
           test "$(git -C godot rev-parse HEAD)" = "${GODOT_COMMIT_SHA}"
 
-      - name: Build Variant A (stock) ARM64 runtime AAR
+      - name: Verify and apply Godot 4.4.1 patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C godot apply --check "${GITHUB_WORKSPACE}/patches/godot-4.4.1-texture-fallback.patch"
+          git -C godot apply "${GITHUB_WORKSPACE}/patches/godot-4.4.1-texture-fallback.patch"
+          git -C godot apply --check "${GITHUB_WORKSPACE}/patches/godot-4.4.1-pread-fd-and-session.patch"
+          git -C godot apply "${GITHUB_WORKSPACE}/patches/godot-4.4.1-pread-fd-and-session.patch"
+          git -C godot status --short
+          git -C godot diff --stat
+
+      - name: Run host Linux pread64 concurrency smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror -Igodot/core/io tests/pread_fd_smoke_test.cpp -o /tmp/pread_fd_smoke_test
+          /tmp/pread_fd_smoke_test
+          rm -f /tmp/pread_fd_smoke_test
+
+      - name: Build patched ARM64 runtime AAR
         shell: bash
         run: |
           set -euo pipefail
@@ -103,60 +128,48 @@ jobs:
           cd platform/android/java
           chmod +x ./gradlew
           ./gradlew :lib:assembleTemplateRelease -x :lib:compileGodotNativeLibsTemplateReleaseArm64 --no-daemon
-          cp lib/build/outputs/aar/godot-lib.template_release.aar "${GITHUB_WORKSPACE}/artifacts/godot-lib.4.4.1-stock.template_release.aar"
-          test -s "${GITHUB_WORKSPACE}/artifacts/godot-lib.4.4.1-stock.template_release.aar"
+          cp lib/build/outputs/aar/godot-lib.template_release.aar "${GITHUB_WORKSPACE}/artifacts/godot-lib.4.4.1-narabox-1b.template_release.aar"
+          test -s "${GITHUB_WORKSPACE}/artifacts/godot-lib.4.4.1-narabox-1b.template_release.aar"
 
-      - name: Verify and apply texture fallback patch
-        shell: bash
-        run: |
-          set -euo pipefail
-          git -C godot apply --check "${GITHUB_WORKSPACE}/patches/godot-4.4.1-texture-fallback.patch"
-          git -C godot apply "${GITHUB_WORKSPACE}/patches/godot-4.4.1-texture-fallback.patch"
-          git -C godot diff --stat
-
-      - name: Build Variant B (patched) ARM64 runtime AAR
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd godot
-          scons -j"$(nproc)" platform=android arch=arm64 target=template_release debug_symbols=no lto=none
-          test -s platform/android/java/lib/libs/release/arm64-v8a/libgodot_android.so
-          cd platform/android/java
-          rm -rf lib/build/outputs/aar lib/build/intermediates/merged_jni_libs lib/build/intermediates/stripped_native_libs
-          ./gradlew :lib:assembleTemplateRelease -x :lib:compileGodotNativeLibsTemplateReleaseArm64 --no-daemon
-          cp lib/build/outputs/aar/godot-lib.template_release.aar "${GITHUB_WORKSPACE}/artifacts/godot-lib.4.4.1-patched.template_release.aar"
-          test -s "${GITHUB_WORKSPACE}/artifacts/godot-lib.4.4.1-patched.template_release.aar"
-
-      - name: Verify AAR outputs and generate checksums
+      - name: Verify AAR contents, JNI exports, Java APIs, and checksums
         shell: bash
         run: |
           set -euo pipefail
           echo "Disk usage after build:"
           df -h
           cd artifacts
-          unzip -l godot-lib.4.4.1-stock.template_release.aar | grep -F "jni/arm64-v8a/libgodot_android.so"
-          unzip -l godot-lib.4.4.1-stock.template_release.aar | grep -F "jni/arm64-v8a/libc++_shared.so"
-          unzip -l godot-lib.4.4.1-patched.template_release.aar | grep -F "jni/arm64-v8a/libgodot_android.so"
-          unzip -l godot-lib.4.4.1-patched.template_release.aar | grep -F "jni/arm64-v8a/libc++_shared.so"
-          STOCK_SHA="$(sha256sum godot-lib.4.4.1-stock.template_release.aar | awk '{print $1}')"
-          PATCHED_SHA="$(sha256sum godot-lib.4.4.1-patched.template_release.aar | awk '{print $1}')"
-          test "${STOCK_SHA}" != "${PATCHED_SHA}"
-          sha256sum godot-lib.4.4.1-stock.template_release.aar godot-lib.4.4.1-patched.template_release.aar > SHA256SUMS-godot.txt
+          AAR_FILE="godot-lib.4.4.1-narabox-1b.template_release.aar"
+          unzip -l "${AAR_FILE}" | grep -F "jni/arm64-v8a/libgodot_android.so"
+          unzip -l "${AAR_FILE}" | grep -F "jni/arm64-v8a/libc++_shared.so"
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "${VERIFY_DIR}"' EXIT
+          unzip -q "${AAR_FILE}" "jni/arm64-v8a/libgodot_android.so" "classes.jar" -d "${VERIFY_DIR}"
+          SO_FILE="${VERIFY_DIR}/jni/arm64-v8a/libgodot_android.so"
+          readelf -h "${SO_FILE}" | grep -F "AArch64"
+          nm -D --defined-only "${SO_FILE}" | grep -E '[[:space:]]T[[:space:]]+Java_org_godotengine_godot_GodotLib_registerPackFd$'
+          nm -D --defined-only "${SO_FILE}" | grep -E '[[:space:]]T[[:space:]]+Java_org_godotengine_godot_GodotLib_clearPackFds$'
+          readelf -Ws --dyn-syms "${SO_FILE}" | grep -E 'FUNC[[:space:]]+GLOBAL[[:space:]]+DEFAULT[[:space:]]+[0-9]+[[:space:]]+Java_org_godotengine_godot_GodotLib_registerPackFd([[:space:]]|$)'
+          readelf -Ws --dyn-syms "${SO_FILE}" | grep -E 'FUNC[[:space:]]+GLOBAL[[:space:]]+DEFAULT[[:space:]]+[0-9]+[[:space:]]+Java_org_godotengine_godot_GodotLib_clearPackFds([[:space:]]|$)'
+          javap -cp "${VERIFY_DIR}/classes.jar" -p org.godotengine.godot.GodotLib | grep -F "public static native boolean registerPackFd(java.lang.String, int);"
+          javap -cp "${VERIFY_DIR}/classes.jar" -p org.godotengine.godot.GodotLib | grep -F "public static native void clearPackFds();"
+          javap -cp "${VERIFY_DIR}/classes.jar" -p org.godotengine.godot.GodotIO | grep -F "public static void setUserDataDirOverride(java.lang.String);"
+          javap -cp "${VERIFY_DIR}/classes.jar" -p org.godotengine.godot.GodotIO | grep -F "public static java.lang.String getUserDataDirOverride();"
+          sha256sum "${AAR_FILE}" > SHA256SUMS-godot.txt
           cat SHA256SUMS-godot.txt
           sha256sum -c SHA256SUMS-godot.txt
 
       - name: Upload Godot 4.4.1 ARM64 AAR artifacts
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: godot-4.4.1-android-arm64-aar
+          name: godot-4.4.1-narabox-1b-android-arm64-aar
           path: |
-            artifacts/godot-lib.4.4.1-stock.template_release.aar
-            artifacts/godot-lib.4.4.1-patched.template_release.aar
+            artifacts/godot-lib.4.4.1-narabox-1b.template_release.aar
             artifacts/SHA256SUMS-godot.txt
           if-no-files-found: error
 
   build-limboai-arm64:
     name: Build LimboAI v1.5.3 Android ARM64 GDExtension
+    if: ${{ inputs.build_limboai == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
