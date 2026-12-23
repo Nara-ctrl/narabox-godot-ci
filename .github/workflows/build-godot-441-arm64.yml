@@ -1,0 +1,271 @@
+name: Build Godot 4.4.1 ARM64 Android Runtime and LimboAI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-godot-aar:
+    name: Build Godot 4.4.1 ARM64 AAR (Stock and Patched)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GODOT_COMMIT_SHA: 49a5bc7b616bd04689a2c89e89bda41f50241464
+      ANDROID_NDK_VERSION: 23.2.8568313
+      ANDROID_COMPILE_SDK: "34"
+      ANDROID_BUILD_TOOLS: 34.0.0
+      SCONS_VERSION: 4.8.1
+    steps:
+      - name: Checkout CI repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Disk usage before cleanup:"
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup
+          ANDROID_SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ -d "${ANDROID_SDK_DIR}/platforms" ]; then
+            sudo find "${ANDROID_SDK_DIR}/platforms" -mindepth 1 -maxdepth 1 ! -name "android-${ANDROID_COMPILE_SDK}" -exec rm -rf {} +
+          fi
+          if [ -d "${ANDROID_SDK_DIR}/build-tools" ]; then
+            sudo find "${ANDROID_SDK_DIR}/build-tools" -mindepth 1 -maxdepth 1 ! -name "${ANDROID_BUILD_TOOLS}" -exec rm -rf {} +
+          fi
+          if [ -d "${ANDROID_SDK_DIR}/ndk" ]; then
+            sudo find "${ANDROID_SDK_DIR}/ndk" -mindepth 1 -maxdepth 1 ! -name "${ANDROID_NDK_VERSION}" -exec rm -rf {} +
+          fi
+          sudo rm -rf "${ANDROID_SDK_DIR}/system-images" "${ANDROID_SDK_DIR}/add-ons" "${ANDROID_SDK_DIR}/extras" "${ANDROID_SDK_DIR}/ndk-bundle"
+          sudo chown -R "$(id -u):$(id -g)" "${ANDROID_SDK_DIR}"
+          echo "Disk usage after cleanup:"
+          df -h
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Install SCons
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir "scons==${SCONS_VERSION}"
+          scons --version
+
+      - name: Ensure required Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ANDROID_SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="${ANDROID_SDK_DIR}/cmdline-tools/latest/bin/sdkmanager"
+          test -x "${SDKMANAGER}"
+          (set +o pipefail; yes | "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_DIR}" --licenses > /dev/null) || true
+          "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_DIR}" "ndk;${ANDROID_NDK_VERSION}" "platforms;android-${ANDROID_COMPILE_SDK}" "build-tools;${ANDROID_BUILD_TOOLS}"
+          NDK_DIR="${ANDROID_SDK_DIR}/ndk/${ANDROID_NDK_VERSION}"
+          test -d "${NDK_DIR}"
+          echo "ANDROID_HOME=${ANDROID_SDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK=${NDK_DIR}" >> "${GITHUB_ENV}"
+          java -version
+
+      - name: Shallow-fetch pinned Godot 4.4.1-stable
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p godot artifacts
+          git -C godot init
+          git -C godot remote add origin https://github.com/godotengine/godot.git
+          git -C godot fetch --depth 1 origin "${GODOT_COMMIT_SHA}"
+          git -C godot checkout --detach FETCH_HEAD
+          test "$(git -C godot rev-parse HEAD)" = "${GODOT_COMMIT_SHA}"
+
+      - name: Build Variant A (stock) ARM64 runtime AAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd godot
+          scons -j"$(nproc)" platform=android arch=arm64 target=template_release debug_symbols=no lto=none
+          test -s platform/android/java/lib/libs/release/arm64-v8a/libgodot_android.so
+          cd platform/android/java
+          chmod +x ./gradlew
+          ./gradlew :lib:assembleTemplateRelease -x :lib:compileGodotNativeLibsTemplateReleaseArm64 --no-daemon
+          cp lib/build/outputs/aar/godot-lib.template_release.aar "${GITHUB_WORKSPACE}/artifacts/godot-lib.4.4.1-stock.template_release.aar"
+          test -s "${GITHUB_WORKSPACE}/artifacts/godot-lib.4.4.1-stock.template_release.aar"
+
+      - name: Verify and apply texture fallback patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C godot apply --check "${GITHUB_WORKSPACE}/patches/godot-4.4.1-texture-fallback.patch"
+          git -C godot apply "${GITHUB_WORKSPACE}/patches/godot-4.4.1-texture-fallback.patch"
+          git -C godot diff --stat
+
+      - name: Build Variant B (patched) ARM64 runtime AAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd godot
+          scons -j"$(nproc)" platform=android arch=arm64 target=template_release debug_symbols=no lto=none
+          test -s platform/android/java/lib/libs/release/arm64-v8a/libgodot_android.so
+          cd platform/android/java
+          rm -rf lib/build/outputs/aar lib/build/intermediates/merged_jni_libs lib/build/intermediates/stripped_native_libs
+          ./gradlew :lib:assembleTemplateRelease -x :lib:compileGodotNativeLibsTemplateReleaseArm64 --no-daemon
+          cp lib/build/outputs/aar/godot-lib.template_release.aar "${GITHUB_WORKSPACE}/artifacts/godot-lib.4.4.1-patched.template_release.aar"
+          test -s "${GITHUB_WORKSPACE}/artifacts/godot-lib.4.4.1-patched.template_release.aar"
+
+      - name: Verify AAR outputs and generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Disk usage after build:"
+          df -h
+          cd artifacts
+          unzip -l godot-lib.4.4.1-stock.template_release.aar | grep -F "jni/arm64-v8a/libgodot_android.so"
+          unzip -l godot-lib.4.4.1-stock.template_release.aar | grep -F "jni/arm64-v8a/libc++_shared.so"
+          unzip -l godot-lib.4.4.1-patched.template_release.aar | grep -F "jni/arm64-v8a/libgodot_android.so"
+          unzip -l godot-lib.4.4.1-patched.template_release.aar | grep -F "jni/arm64-v8a/libc++_shared.so"
+          STOCK_SHA="$(sha256sum godot-lib.4.4.1-stock.template_release.aar | awk '{print $1}')"
+          PATCHED_SHA="$(sha256sum godot-lib.4.4.1-patched.template_release.aar | awk '{print $1}')"
+          test "${STOCK_SHA}" != "${PATCHED_SHA}"
+          sha256sum godot-lib.4.4.1-stock.template_release.aar godot-lib.4.4.1-patched.template_release.aar > SHA256SUMS-godot.txt
+          cat SHA256SUMS-godot.txt
+          sha256sum -c SHA256SUMS-godot.txt
+
+      - name: Upload Godot 4.4.1 ARM64 AAR artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: godot-4.4.1-android-arm64-aar
+          path: |
+            artifacts/godot-lib.4.4.1-stock.template_release.aar
+            artifacts/godot-lib.4.4.1-patched.template_release.aar
+            artifacts/SHA256SUMS-godot.txt
+          if-no-files-found: error
+
+  build-limboai-arm64:
+    name: Build LimboAI v1.5.3 Android ARM64 GDExtension
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      LIMBOAI_COMMIT_SHA: 1190119542717d30b1903ac87dab8838a1024b17
+      GODOT_CPP_COMMIT_SHA: 714c9e2c165db2dcb7e6ea57e62a04204d3cfbfa
+      ANDROID_NDK_VERSION: 23.2.8568313
+      SCONS_VERSION: 4.8.1
+    steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Disk usage before cleanup:"
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup
+          ANDROID_SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ -d "${ANDROID_SDK_DIR}/ndk" ]; then
+            sudo find "${ANDROID_SDK_DIR}/ndk" -mindepth 1 -maxdepth 1 ! -name "${ANDROID_NDK_VERSION}" -exec rm -rf {} +
+          fi
+          sudo rm -rf "${ANDROID_SDK_DIR}/system-images" "${ANDROID_SDK_DIR}/add-ons" "${ANDROID_SDK_DIR}/extras" "${ANDROID_SDK_DIR}/ndk-bundle"
+          sudo chown -R "$(id -u):$(id -g)" "${ANDROID_SDK_DIR}"
+          echo "Disk usage after cleanup:"
+          df -h
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Install SCons
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir "scons==${SCONS_VERSION}"
+          scons --version
+
+      - name: Ensure required Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ANDROID_SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="${ANDROID_SDK_DIR}/cmdline-tools/latest/bin/sdkmanager"
+          test -x "${SDKMANAGER}"
+          (set +o pipefail; yes | "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_DIR}" --licenses > /dev/null) || true
+          "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_DIR}" "ndk;${ANDROID_NDK_VERSION}"
+          NDK_DIR="${ANDROID_SDK_DIR}/ndk/${ANDROID_NDK_VERSION}"
+          test -d "${NDK_DIR}"
+          echo "ANDROID_HOME=${ANDROID_SDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK=${NDK_DIR}" >> "${GITHUB_ENV}"
+
+      - name: Shallow-fetch pinned LimboAI and godot-cpp
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p limboai artifacts
+          git -C limboai init
+          git -C limboai remote add origin https://github.com/limbonaut/limboai.git
+          git -C limboai fetch --depth 1 origin "${LIMBOAI_COMMIT_SHA}"
+          git -C limboai checkout --detach FETCH_HEAD
+          test "$(git -C limboai rev-parse HEAD)" = "${LIMBOAI_COMMIT_SHA}"
+          mkdir -p limboai/godot-cpp
+          git -C limboai/godot-cpp init
+          git -C limboai/godot-cpp remote add origin https://github.com/godotengine/godot-cpp.git
+          git -C limboai/godot-cpp fetch --depth 1 origin "${GODOT_CPP_COMMIT_SHA}"
+          git -C limboai/godot-cpp checkout --detach FETCH_HEAD
+          test "$(git -C limboai/godot-cpp rev-parse HEAD)" = "${GODOT_CPP_COMMIT_SHA}"
+          grep -F 'compatibility_minimum = "4.2"' limboai/gdextension/limboai.gdextension
+          grep -F 'entry_symbol = "limboai_init"' limboai/gdextension/limboai.gdextension
+
+      - name: Build LimboAI ARM64 template release library
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd limboai
+          scons -j"$(nproc)" platform=android arch=arm64 target=template_release debug_symbols=no dev_build=no deploy_icons=no deploy_manifest=no
+          cp demo/addons/limboai/bin/liblimboai.android.template_release.arm64.so "${GITHUB_WORKSPACE}/artifacts/liblimboai.android.template_release.arm64.so"
+          test -s "${GITHUB_WORKSPACE}/artifacts/liblimboai.android.template_release.arm64.so"
+
+      - name: Verify ELF architecture, exported symbol, and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Disk usage after build:"
+          df -h
+          cd artifacts
+          SO_FILE="liblimboai.android.template_release.arm64.so"
+          readelf -h "${SO_FILE}"
+          readelf -h "${SO_FILE}" | grep -F "AArch64"
+          nm -D --defined-only "${SO_FILE}" | grep -E '[[:space:]]T[[:space:]]+limboai_init$'
+          readelf -Ws --dyn-syms "${SO_FILE}" | grep -E 'FUNC[[:space:]]+GLOBAL[[:space:]]+DEFAULT[[:space:]]+[0-9]+[[:space:]]+limboai_init([[:space:]]|$)'
+          sha256sum "${SO_FILE}" > SHA256SUMS-limboai.txt
+          cat SHA256SUMS-limboai.txt
+          sha256sum -c SHA256SUMS-limboai.txt
+
+      - name: Upload LimboAI ARM64 artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: limboai-v1.5.3-android-arm64
+          path: |
+            artifacts/liblimboai.android.template_release.arm64.so
+            artifacts/SHA256SUMS-limboai.txt
+          if-no-files-found: error

@@ -1,0 +1,6 @@
+artifacts/
+godot/
+limboai/
+*.aar
+*.so
+.DS_Store

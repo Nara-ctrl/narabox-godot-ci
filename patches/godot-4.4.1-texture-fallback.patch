@@ -1,0 +1,64 @@
+diff --git a/core/io/resource_importer.cpp b/core/io/resource_importer.cpp
+index b7a14f2..caf44a6 100644
+--- a/core/io/resource_importer.cpp
++++ b/core/io/resource_importer.cpp
+@@ -33,4 +33,5 @@
+ #include "core/config/project_settings.h"
+ #include "core/io/config_file.h"
++#include "core/io/image.h"
+ #include "core/os/os.h"
+ #include "core/variant/variant_parser.h"
+@@ -38,4 +39,17 @@
+ ResourceFormatImporterLoadOnStartup ResourceImporter::load_on_startup = nullptr;
+ 
++static bool _can_decompress_texture_format(const String &p_format_tag) {
++	if (p_format_tag == "astc") {
++		return Image::_image_decompress_astc != nullptr;
++	} else if (p_format_tag == "bptc") {
++		return Image::_image_decompress_bptc != nullptr;
++	} else if (p_format_tag == "etc2") {
++		return Image::_image_decompress_etc2 != nullptr;
++	} else if (p_format_tag == "s3tc") {
++		return Image::_image_decompress_bc != nullptr;
++	}
++	return false;
++}
++
+ bool ResourceFormatImporter::SortImporterByName::operator()(const Ref<ResourceImporter> &p_a, const Ref<ResourceImporter> &p_b) const {
+ 	return p_a->get_importer_name() < p_b->get_importer_name();
+@@ -64,4 +78,6 @@ Error ResourceFormatImporter::_get_path_and_type(const String &p_path, PathAndTy
+ 	}
+ 
++	String decomp_path;
++	bool decomp_path_found = false;
+ 	int lines = 0;
+ 	String error_text;
+@@ -74,4 +90,9 @@ Error ResourceFormatImporter::_get_path_and_type(const String &p_path, PathAndTy
+ 		err = VariantParser::parse_tag_assign_eof(&stream, lines, error_text, next_tag, assign, value, nullptr, true);
+ 		if (err == ERR_FILE_EOF) {
++			if (!path_found && decomp_path_found) {
++				print_verbose(vformat("No natively supported texture format found for %s, using decompressable format %s.", p_path, decomp_path));
++				r_path_and_type.path = decomp_path;
++			}
++
+ 			return OK;
+ 		} else if (err != OK) {
+@@ -83,4 +104,8 @@ Error ResourceFormatImporter::_get_path_and_type(const String &p_path, PathAndTy
+ 			if (!path_found && assign.begins_with("path.") && r_path_and_type.path.is_empty()) {
+ 				String feature = assign.get_slicec('.', 1);
++				if (!decomp_path_found && _can_decompress_texture_format(feature)) {
++					decomp_path = value;
++					decomp_path_found = true;
++				}
+ 				if (OS::get_singleton()->has_feature(feature)) {
+ 					r_path_and_type.path = value;
+@@ -112,4 +137,9 @@ Error ResourceFormatImporter::_get_path_and_type(const String &p_path, PathAndTy
+ 	}
+ 
++	if (!path_found && decomp_path_found) {
++		print_verbose(vformat("No natively supported texture format found for %s, using decompressable format %s.", p_path, decomp_path));
++		r_path_and_type.path = decomp_path;
++	}
++
+ #ifdef TOOLS_ENABLED
+ 	if (r_path_and_type.metadata && !r_path_and_type.path.is_empty()) {
