@@ -99,12 +99,14 @@ jobs:
           git -C godot checkout --detach FETCH_HEAD
           test "$(git -C godot rev-parse HEAD)" = "${GODOT_COMMIT_SHA}"
 
-      - name: Verify and apply Godot 3.6.3 patch
+      - name: Verify and apply Godot 3.6.3 patches
         shell: bash
         run: |
           set -euo pipefail
           git -C godot apply --check "${GITHUB_WORKSPACE}/patches/godot-3x-narabox-1c.patch"
           git -C godot apply "${GITHUB_WORKSPACE}/patches/godot-3x-narabox-1c.patch"
+          git -C godot apply --check "${GITHUB_WORKSPACE}/patches/godot-3x-gles3-dof-blur-fix.patch"
+          git -C godot apply "${GITHUB_WORKSPACE}/patches/godot-3x-gles3-dof-blur-fix.patch"
           git -C godot status --short
           git -C godot diff --stat
 

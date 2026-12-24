@@ -1,0 +1,60 @@
+diff --git a/drivers/gles3/rasterizer_scene_gles3.cpp b/drivers/gles3/rasterizer_scene_gles3.cpp
+index 40df5a3..b3614bc 100644
+--- a/drivers/gles3/rasterizer_scene_gles3.cpp
++++ b/drivers/gles3/rasterizer_scene_gles3.cpp
+@@ -3389,3 +3389,3 @@ void RasterizerSceneGLES3::_render_mrts(Environment *env, const CameraMatrix &p_
+ 
+-		_copy_screen(true);
++		_copy_screen(false);
+ 
+@@ -3416,3 +3416,3 @@ void RasterizerSceneGLES3::_render_mrts(Environment *env, const CameraMatrix &p_
+ 				}
+-				_copy_screen(true);
++				_copy_screen(false);
+ 			}
+@@ -3570,3 +3570,3 @@ void RasterizerSceneGLES3::_render_mrts(Environment *env, const CameraMatrix &p_
+ 
+-	_copy_screen(true);
++	_copy_screen(false);
+ 
+@@ -3781,3 +3781,3 @@ void RasterizerSceneGLES3::_post_process(Environment *env, const CameraMatrix &p
+ 
+-		_copy_screen(true);
++		_copy_screen(false);
+ 
+@@ -4415,3 +4415,3 @@ void RasterizerSceneGLES3::render_scene(const Transform &p_cam_transform, const
+ 
+-				_copy_screen(true, true);
++				_copy_screen(true, false);
+ 
+@@ -4465,3 +4465,3 @@ void RasterizerSceneGLES3::render_scene(const Transform &p_cam_transform, const
+ 
+-					_copy_screen(true, true);
++					_copy_screen(true, false);
+ 
+diff --git a/drivers/gles3/shaders/effect_blur.glsl b/drivers/gles3/shaders/effect_blur.glsl
+index a118db2..674c5de 100644
+--- a/drivers/gles3/shaders/effect_blur.glsl
++++ b/drivers/gles3/shaders/effect_blur.glsl
+@@ -111,4 +111,4 @@ uniform float glow_hdr_scale;
+ 
+-uniform float camera_z_far;
+-uniform float camera_z_near;
++uniform highp float camera_z_far;
++uniform highp float camera_z_near;
+ 
+@@ -195,3 +195,3 @@ void main() {
+ 
+-	float depth = textureLod(dof_source_depth, uv_interp, 0.0).r;
++	highp float depth = textureLod(dof_source_depth, uv_interp, 0.0).r;
+ 	depth = depth * 2.0 - 1.0;
+@@ -212,3 +212,3 @@ void main() {
+ 
+-		float tap_depth = texture(dof_source_depth, tap_uv, 0.0).r;
++		highp float tap_depth = textureLod(dof_source_depth, tap_uv, 0.0).r;
+ 		tap_depth = tap_depth * 2.0 - 1.0;
+@@ -253,3 +253,3 @@ void main() {
+ 
+-		float tap_depth = texture(dof_source_depth, tap_uv, 0.0).r;
++		highp float tap_depth = textureLod(dof_source_depth, tap_uv, 0.0).r;
+ 		tap_depth = tap_depth * 2.0 - 1.0;
